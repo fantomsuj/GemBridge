@@ -24,6 +24,7 @@ from ..file_ops import (
     _get_shell_dialect,
     _spec_collect_git,
     _spec_collect_hub,
+    _spec_collect_manifests,
     _spec_collect_ports,
     _spec_collect_runtime,
     _spec_collect_tree,
@@ -37,6 +38,7 @@ from ..security import (
     audit_event,
     get_caller_identity,
     resolve_effective_profile,
+    resolve_workspace_path_with_root,
 )
 from ._common import (
     _call_find_rg_exec,
@@ -164,7 +166,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         if eff_ro
         else [
             "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
-            "go_test", "cargo_check", "session_sync", "wt",
+            "go_test", "cargo_check", "swift_check", "session_sync", "wt",
         ]
     )
     for extra_t in _call_list_extra_allowed_tools(ctx, eff_ro, eff_shell):
@@ -246,12 +248,33 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
     if caller_mode != "mcp":
         spec_payload["endpoints"] = endpoints
 
+    raw_path = (request.query_params.get("path") or "").strip()
+    target_ws = snap["workspace_root"]
+    target_base_root = target_ws
+    target_rel_prefix = ""
+    target_rel = ""
+    if raw_path:
+        try:
+            target_ws, target_rel, target_base_root, target_rel_prefix = resolve_workspace_path_with_root(
+                ctx, raw_path, must_exist=True, reject_links=True
+            )
+        except PermissionError as exc:
+            return _error_json(ctx, 403, str(exc), hint=getattr(exc, "hint", "Check path stays inside WORKSPACE_ROOT."))
+        except FileNotFoundError as exc:
+            return _error_json(ctx, 404, str(exc))
+        except Exception as exc:
+            return _error_json(ctx, 400, str(exc))
+        if not target_ws.is_dir():
+            return _error_json(ctx, 400, "Target path is not a directory")
+        spec_payload["target_path"] = target_rel
+        spec_payload["manifests"] = await asyncio.to_thread(_spec_collect_manifests, ctx, target_ws)
+
     include_raw = (request.query_params.get("include") or "").strip()
     if include_raw:
         requested = [s.strip().lower() for s in include_raw.split(",") if s.strip()]
         valid_sections = ("tree", "git", "runtime", "ports", "hub", "memory")
         wanted = [s for s in dict.fromkeys(requested) if s in valid_sections]
-        ws = snap["workspace_root"]
+        ws = target_ws
         project_raw = (request.query_params.get("project") or "").strip()
         if project_raw:
             eff_project = project_raw
@@ -267,9 +290,30 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         async def _run_section(sec_name: str) -> tuple[str, dict[str, Any]]:
             try:
                 if sec_name == "tree":
-                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_tree, ctx, ws, tree_max, 1.5), timeout=2.5)
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _spec_collect_tree,
+                            ctx,
+                            ws,
+                            tree_max,
+                            1.5,
+                            base_root=target_base_root,
+                            rel_prefix=target_rel_prefix,
+                        ),
+                        timeout=2.5,
+                    )
                 elif sec_name == "git":
-                    data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_git, ctx, ws, 1.5), timeout=2.5)
+                    data = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            _spec_collect_git,
+                            ctx,
+                            ws,
+                            1.5,
+                            base_root=target_base_root,
+                            rel_prefix=target_rel_prefix,
+                        ),
+                        timeout=2.5,
+                    )
                 elif sec_name == "runtime":
                     data = await asyncio.wait_for(asyncio.to_thread(_spec_collect_runtime, ctx, eff_shell), timeout=2.5)
                 elif sec_name == "ports":

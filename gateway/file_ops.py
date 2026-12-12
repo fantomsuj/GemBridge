@@ -11,10 +11,12 @@ import asyncio
 import collections
 from collections.abc import Sequence
 import csv
+import difflib
 import fnmatch
 import functools
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -62,6 +64,7 @@ from .security import (
     GatewayPermissionError,
     _active_write_protected_root_files,
     _error_json,
+    _format_display_rel,
     _is_link_or_junction,
     _is_sensitive_path,
     audit_event,
@@ -1114,6 +1117,26 @@ def _plan_single_file_patch(
     }
 
 
+def _build_plan_unified_diff(ctx: GatewayContext, plan: dict[str, Any], *, max_chars: int = 16000) -> str:
+    """Build a redacted unified diff string for a planned patch without writing disk."""
+    orig_text = _decode_bytes(plan["orig_bytes"]).replace("\r\n", "\n")
+    out_text = _decode_bytes(plan["out_bytes"]).replace("\r\n", "\n")
+    rel = str(plan["rel"])
+    lines = list(
+        difflib.unified_diff(
+            orig_text.splitlines(),
+            out_text.splitlines(),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+            lineterm="",
+        )
+    )
+    diff_text = ctx.redact("\n".join(lines))
+    if len(diff_text) > max_chars:
+        diff_text = diff_text[: max(0, max_chars - 24)] + "\n... [diff truncated]"
+    return diff_text
+
+
 async def _execute_multi_file_patch(
     ctx: GatewayContext,
     ip: str,
@@ -1123,6 +1146,7 @@ async def _execute_multi_file_patch(
     caller: Any | None = None,
     post_hashes_out: dict[Path, str] | None = None,
     effective_profile: str | None = None,
+    dry_run: bool = False,
 ) -> JSONResponse:
     if not isinstance(files_spec, list) or not files_spec:
         return _error_json(ctx, 400, "'files' must be a non-empty list of {path, edits}")
@@ -1191,6 +1215,8 @@ async def _execute_multi_file_patch(
             lock_paths.append(res_p)
         with ctx.acquire_path_locks(lock_paths):
             plans = _plan_all()
+            if dry_run:
+                return plans, None, None, {}, {}
             cp_id = _safe_create_checkpoint(
                 ctx,
                 "files_patch_multi",
@@ -1213,6 +1239,35 @@ async def _execute_multi_file_patch(
         return plans, cp_id, commit_err, post_hashes, advisories
 
     plans, cp_id, commit_err, post_hashes, advisories = await asyncio.to_thread(_locked_multi_patch)
+    if dry_run:
+        total_edits = sum(int(p["edits_applied"]) for p in plans)
+        audit_event(
+            ctx,
+            ip,
+            "POST",
+            endpoint,
+            200,
+            {"dry_run": True, "files": [p["rel"] for p in plans[:10]], "count": len(plans), "total_edits": total_edits},
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "dry_run": True,
+                "total_files": len(plans),
+                "total_edits": total_edits,
+                "files": [
+                    {
+                        "path": p["rel"],
+                        "edits_applied": p["edits_applied"],
+                        "bytes": len(p["out_bytes"]),
+                        "eol": p["eol"],
+                        "encoding": p["encoding"],
+                        "diff": _build_plan_unified_diff(ctx, p),
+                    }
+                    for p in plans
+                ],
+            }
+        )
     if post_hashes_out is not None and post_hashes:
         post_hashes_out.update(post_hashes)
     if commit_err is not None:
@@ -1469,8 +1524,12 @@ def _spec_collect_tree(
     ws: Path,
     max_entries: int = 60,
     timeout_sec: float = 1.5,
+    *,
+    base_root: Path | None = None,
+    rel_prefix: str = "",
 ) -> dict[str, Any]:
     """Fast breadth-first workspace tree snapshot with internal wall-clock deadline and broad-root shallow cap."""
+    eff_base = base_root if base_root is not None else ws
     cap = max(10, min(120, int(max_entries)))
     broad_root = cfg.is_broad_root_dir(ws)
     max_depth = 1 if broad_root else 2
@@ -1532,14 +1591,13 @@ def _spec_collect_tree(
                 timed_out = True
                 truncated = True
                 break
-            try:
-                c_rel = child.relative_to(ws).as_posix()
-            except ValueError:
+            c_rel = _format_display_rel(ctx, child)
+            if not c_rel or c_rel == ".":
                 continue
             key = os.path.normcase(c_rel)
             if key in seen_entries:
                 continue
-            if _is_sensitive_path(ctx, child, c_rel, base_root=ws):
+            if _is_sensitive_path(ctx, child, c_rel, base_root=eff_base):
                 continue
             seen_entries.add(key)
             entries.append({"path": c_rel, "type": "dir" if is_dir else "file"})
@@ -1556,9 +1614,121 @@ def _spec_collect_tree(
     }
 
 
-def _spec_collect_git(ctx: GatewayContext, ws: Path, timeout_sec: float = 1.5) -> dict[str, Any]:
-    if not _is_inside_workspace_git_repo(ctx, ws, base_root=ws):
-        return {"is_repo": False}
+def _spec_collect_sub_repos(
+    ctx: GatewayContext,
+    root_dir: Path,
+    *,
+    base_root: Path | None = None,
+    rel_prefix: str = "",
+    limit: int = 60,
+) -> list[dict[str, str]]:
+    """Fast zero-subprocess discovery of immediate child git repositories under a multi-repo parent."""
+    eff_base = base_root if base_root is not None else root_dir
+    repos: list[dict[str, str]] = []
+    candidates: list[tuple[str, Path]] = []
+    try:
+        with os.scandir(root_dir) as it:
+            for ent in it:
+                name = ent.name
+                if name.startswith("."):
+                    continue
+                try:
+                    if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                child = Path(ent.path)
+                if _is_link_or_junction(child):
+                    continue
+                candidates.append((name, child))
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda item: item[0].lower())
+    for _name, child in candidates:
+        if len(repos) >= limit:
+            break
+        git_entry = child / ".git"
+        if not git_entry.exists():
+            continue
+        c_rel = _format_display_rel(ctx, child)
+        if not c_rel or c_rel == ".":
+            continue
+        if _is_sensitive_path(ctx, child, c_rel, base_root=eff_base):
+            continue
+        branch = ""
+        head_file = git_entry / "HEAD"
+        if git_entry.is_dir() and head_file.is_file() and not _is_link_or_junction(head_file):
+            try:
+                head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
+                if head_raw.startswith("ref: "):
+                    ref = head_raw[5:].strip()
+                    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+                elif head_raw:
+                    branch = head_raw[:8]
+            except OSError:
+                pass
+        repos.append({"path": c_rel, "branch": branch})
+    return repos
+
+
+def _spec_collect_manifests(ctx: GatewayContext, target_dir: Path) -> dict[str, Any]:
+    """Zero-subprocess manifest & runner hints for a repo or workspace folder."""
+    info: dict[str, Any] = {}
+    pkg_json = target_dir / "package.json"
+    if pkg_json.is_file() and not _is_link_or_junction(pkg_json):
+        try:
+            raw_pkg = pkg_json.read_text(encoding="utf-8", errors="replace")[:65536]
+            parsed = json.loads(raw_pkg)
+            if isinstance(parsed, dict) and isinstance(parsed.get("scripts"), dict):
+                scripts = sorted(str(k) for k in parsed["scripts"].keys() if isinstance(k, str))[:25]
+                if scripts:
+                    info["package_scripts"] = scripts
+        except Exception:
+            pass
+    pyproject = target_dir / "pyproject.toml"
+    if pyproject.is_file() and not _is_link_or_junction(pyproject):
+        info["pyproject"] = True
+        try:
+            py_raw = pyproject.read_text(encoding="utf-8", errors="replace")[:32768].lower()
+            hints = [t for t in ("pytest", "ruff", "mypy", "uv") if t in py_raw]
+            if hints:
+                info["python_hints"] = hints
+        except OSError:
+            pass
+    if (target_dir / "Cargo.toml").is_file():
+        info["cargo"] = True
+    if (target_dir / "go.mod").is_file():
+        info["go_mod"] = True
+    if (target_dir / "Package.swift").is_file():
+        info["swift_package"] = True
+    try:
+        xcode_items = sorted(
+            ent.name
+            for ent in os.scandir(target_dir)
+            if ent.name.endswith((".xcodeproj", ".xcworkspace"))
+        )[:10]
+        if xcode_items:
+            info["xcode"] = xcode_items
+    except OSError:
+        pass
+    return info
+
+
+def _spec_collect_git(
+    ctx: GatewayContext,
+    ws: Path,
+    timeout_sec: float = 1.5,
+    *,
+    base_root: Path | None = None,
+    rel_prefix: str = "",
+) -> dict[str, Any]:
+    eff_base = base_root if base_root is not None else ws
+    if not _is_inside_workspace_git_repo(ctx, ws, base_root=eff_base):
+        return {
+            "is_repo": False,
+            "sub_repos": _spec_collect_sub_repos(ctx, ws, base_root=eff_base, rel_prefix=rel_prefix),
+        }
     deadline = time.monotonic() + max(0.5, min(5.0, float(timeout_sec)))
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     env = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=ws)

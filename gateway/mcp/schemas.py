@@ -30,6 +30,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
                 "project": {"type": "string", "description": "Scope name for memory section."},
+                "path": {"type": "string", "description": "Optional repo folder or '@mount' for scoped tree/git/manifests."},
             },
             "additionalProperties": False,
         },
@@ -246,6 +247,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "verify_cwd": {"type": "string", "default": "."},
                 "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
                 "rollback_on_fail": {"type": "boolean", "default": False, "description": "Auto-restore pre-patch checkpoint if verify fails."},
+                "dry_run": {"type": "boolean", "default": False, "description": "Preview unified diff without writing disk."},
                 "compact": {"type": "boolean", "default": True},
                 "max_verify_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
@@ -318,13 +320,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "exec_tool",
-        "description": "Run a short allowlisted tool (<=30s): git (guarded push in Power mode), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt; use job_submit for >15s.",
+        "description": "Run a short allowlisted tool (<=30s): git (guarded push in Power mode), rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, swift_check, session_sync, wt; use job_submit for >15s.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "tool": {
                     "type": "string",
-                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "session_sync", "wt"],
+                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "swift_check", "session_sync", "wt"],
                 },
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
@@ -345,7 +347,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "tool": {
                     "type": "string",
-                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "session_sync", "wt"],
+                    "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "swift_check", "session_sync", "wt"],
                 },
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},

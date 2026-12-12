@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
@@ -187,6 +188,38 @@ def render_systemd_unit(
     )
 
 
+def _build_launchd_path() -> str:
+    """Build a safe macOS launchd PATH preserving Homebrew/user toolchain directories."""
+    home_dir = Path.home()
+    candidates = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        str(home_dir / ".local" / "bin"),
+        str(home_dir / ".bun" / "bin"),
+        str(home_dir / ".cargo" / "bin"),
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = raw_entry.strip()
+        if cleaned and cleaned not in (".", "./") and cleaned.startswith("/") and not any(ord(c) < 32 for c in cleaned):
+            candidates.append(cleaned)
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in candidates:
+        norm = p.rstrip("/") or "/"
+        if norm in seen:
+            continue
+        if Path(norm).is_dir() or norm in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            seen.add(norm)
+            out.append(norm)
+    return os.pathsep.join(out)
+
+
 def render_launchd_plist(
     home_dir: Path,
     *,
@@ -200,6 +233,7 @@ def render_launchd_plist(
     home_str = _reject_control_chars("--home", str(home_res))
     py_exe = _reject_control_chars("python_exe", python_exe or _get_service_python(prefer_pythonw=False, platform="darwin"))
     ctl_py = _reject_control_chars("ctl_script", str((ctl_script or _get_ctl_script()).resolve()))
+    launchd_path = _reject_control_chars("PATH", _build_launchd_path())
     plist_name = f"{label}.plist"
     src_hint = str(generated_path) if generated_path else f"~/Library/LaunchAgents/{plist_name}"
     return "\n".join(
@@ -224,6 +258,11 @@ def render_launchd_plist(
             "  </array>",
             "  <key>WorkingDirectory</key>",
             f"  <string>{xml_escape(home_str)}</string>",
+            "  <key>EnvironmentVariables</key>",
+            "  <dict>",
+            "    <key>PATH</key>",
+            f"    <string>{xml_escape(launchd_path)}</string>",
+            "  </dict>",
             "  <key>RunAtLoad</key>",
             "  <true/>",
             "  <key>KeepAlive</key>",
@@ -440,8 +479,13 @@ def install_launchd_service(
     launchctl = shutil.which("launchctl")
     if not launchctl:
         return False, f"Wrote {plist_path}, but 'launchctl' was not found on PATH."
-    subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, timeout=10)
+    bo = subprocess.run([launchctl, "bootout", f"{domain}/{label}"], capture_output=True, text=True, timeout=10)
+    if bo.returncode == 0:
+        time.sleep(0.5)
     proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0 and bo.returncode == 0:
+        time.sleep(1.0)
+        proc = subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], capture_output=True, text=True, timeout=15)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()[:250]
         return False, f"Wrote {plist_path}, but 'launchctl bootstrap' failed: {err}"

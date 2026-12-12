@@ -60,6 +60,13 @@ def _detect_framework(tool: str, combined: str) -> str:
         return "unittest"
     if re.search(r"(?m)error TS\d+:", combined):
         return "tsc"
+    if (
+        t == "swift_check"
+        or re.search(r"(?m)\*\* (?:BUILD|TEST|ANALYZE) (?:SUCCEEDED|FAILED) \*\*", combined)
+        or re.search(r"(?m)^Test Suite '.*' (?:passed|failed)", combined)
+        or re.search(r"(?m)^.*\.swift:\d+:\d+:\s*(?:error|warning|note):", combined)
+    ):
+        return "swift"
     if t in ("npm_test", "bun_test") or re.search(r"(?m)^\s*(FAIL|PASS)\s+\S+", combined):
         return "npm"
     return "generic"
@@ -203,6 +210,34 @@ def _compact_tsc_or_npm(lines: list[str], exit_code: int, max_chars: int) -> str
     return _join_bounded(kept or non_empty[-35:], max_chars)
 
 
+def _compact_swift(lines: list[str], exit_code: int, max_chars: int) -> str:
+    non_empty = [ln for ln in lines if ln.strip()]
+    if not non_empty:
+        return ""
+    if exit_code == 0:
+        kept = [
+            ln for ln in non_empty
+            if re.search(
+                r"(?:\*\* (?:BUILD|TEST|ANALYZE) SUCCEEDED \*\*|Build complete!|Test Suite '.*' passed|Executed \d+ tests?)",
+                ln,
+            )
+        ]
+        return _join_bounded(kept[-8:] or non_empty[-6:], max_chars)
+
+    kept: list[str] = []
+    for ln in non_empty:
+        s = ln.strip()
+        if (
+            re.search(r":\d+:\d+:\s*(?:error|fatal error):", s, re.I)
+            or re.search(r"(?:^error:|fatal error:|\*\* (?:BUILD|TEST|ANALYZE) FAILED \*\*)", s, re.I)
+            or re.search(r"(?:Test Case '.*' failed|Test Suite '.*' failed|Executed \d+ tests?, with [1-9]\d* failures?)", s)
+            or "XCTAssert" in s
+            or s.startswith(("Testing failed", "The following build commands failed:"))
+        ):
+            kept.append(ln)
+    return _join_bounded(kept or non_empty[-35:], max_chars)
+
+
 def _compact_generic(lines: list[str], exit_code: int, max_chars: int, raw_combined: str = "") -> str:
     stripped = (raw_combined or "").strip()
     # Preserve structured JSON payloads (never slice off the top of valid JSON!)
@@ -284,6 +319,8 @@ def compact_command_output(
         summary = _compact_go_test(lines, exit_code, cap)
     elif fw == "cargo":
         summary = _compact_cargo(lines, exit_code, cap)
+    elif fw == "swift":
+        summary = _compact_swift(lines, exit_code, cap)
     elif fw in ("tsc", "npm"):
         summary = _compact_tsc_or_npm(lines, exit_code, cap)
     else:
@@ -340,7 +377,7 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
 
     head = Path(tokens[0]).name.lower()
     rest = tokens[1:]
-    if head in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test"):
+    if head in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test", "swift_check"):
         return head, rest
     if head in ("pytest", "pytest.exe"):
         return "pytest", rest
@@ -348,6 +385,19 @@ def _try_parse_standard_verify_string(cmd: str) -> tuple[str, list[str]] | None:
         return "python_check", ["ruff", *rest]
     if head in ("mypy", "mypy.exe"):
         return "python_check", ["mypy", *rest]
+    if head in ("uv", "uv.exe") and rest and rest[0] == "run":
+        return "python_check", ["uv", *rest]
+    if head in ("tsc", "tsc.cmd", "tsc.exe"):
+        return "npm_test", ["tsc", *rest]
+    if head in ("npx", "npx.cmd", "npx.exe") and rest and Path(rest[0]).name.lower() in ("tsc", "tsc.cmd", "tsc.exe"):
+        return "npm_test", ["tsc", *rest[1:]]
+    if head in ("swift", "swift.exe") and rest:
+        if rest[0] in ("build", "test"):
+            return "swift_check", rest
+        if rest[0] == "package" and len(rest) >= 2 and rest[1] == "describe":
+            return "swift_check", ["describe", *rest[2:]]
+    if head == "xcodebuild" and rest:
+        return "swift_check", ["xcodebuild", *rest]
     if head in ("python", "python3", "python.exe", "py", "py.exe") and len(rest) >= 2 and rest[0] == "-m":
         mod = rest[1]
         if mod == "pytest":
@@ -488,7 +538,7 @@ def validate_verify_spec(
         # resolve via allowlisted argv builder so Power and Standard modes behave consistently.
         mapped_hint = _try_parse_standard_verify_string(cmd)
         first_tok = cmd.split(None, 1)[0].lower() if cmd else ""
-        if mapped_hint is not None and first_tok in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test"):
+        if mapped_hint is not None and first_tok in ("python_check", "go_test", "cargo_check", "npm_test", "bun_test", "swift_check"):
             tool, args = mapped_hint
             argv, eff_cwd, eff_root = exec_policy._build_allowlisted_argv(
                 ctx,

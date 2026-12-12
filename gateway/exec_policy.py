@@ -1394,13 +1394,72 @@ def _build_python_check_argv(
     *,
     effective_profile: str | None = None,
 ) -> list[str]:
-    if not args or args[0] not in ("py_compile", "unittest", "ruff", "mypy"):
+    if not args or args[0] not in ("py_compile", "unittest", "ruff", "mypy", "uv"):
         raise GatewayPermissionError(
-            "python_check requires args[0] in {'py_compile', 'unittest', 'ruff', 'mypy'}",
-            hint="Use args: ['py_compile', '<file.py>'], ['unittest', 'discover', '-s', 'tests'], ['ruff', 'check', '.'], or ['mypy', '.'].",
+            "python_check requires args[0] in {'py_compile', 'unittest', 'ruff', 'mypy', 'uv'}",
+            hint="Use args: ['py_compile', '<file.py>'], ['unittest', 'discover', '-s', 'tests'], ['ruff', 'check', '.'], ['mypy', '.'], or ['uv', 'run', 'pytest', '-q'].",
         )
     sub = args[0]
     ws = ctx.get_workspace_root()
+    if sub == "uv":
+        if len(args) < 3 or args[1] != "run":
+            raise GatewayPermissionError(
+                "python_check uv requires args starting with ['uv', 'run', '<pytest|ruff|mypy|python>']",
+                hint="Example: ['uv', 'run', 'pytest', '-q'] or ['uv', 'run', 'ruff', 'check', '.'].",
+            )
+        uv_bool_flags = {"--frozen", "--offline", "--no-sync", "--quiet", "-q", "--no-progress", "--isolated", "--no-dev", "--dev", "--all-extras", "--no-default-groups"}
+        uv_val_flags = {"--extra", "--group"}
+        idx = 2
+        while idx < len(args) and args[idx].startswith("-"):
+            tok = args[idx]
+            low = tok.lower()
+            if tok in uv_bool_flags:
+                idx += 1
+                continue
+            if any(low == vf or low.startswith(vf + "=") for vf in uv_val_flags):
+                if "=" in tok:
+                    idx += 1
+                else:
+                    if idx + 1 >= len(args):
+                        raise ValueError(f"uv run flag {tok} requires a value")
+                    idx += 2
+                continue
+            raise GatewayPermissionError(
+                f"uv run flag not allowed: {tok}",
+                hint="Only safe uv run flags (--frozen, --offline, --no-sync, --quiet, --extra, --group) are permitted.",
+            )
+        inner = args[idx:]
+        if not inner:
+            raise ValueError("uv run requires a target command (pytest, ruff, mypy, or python -m ...)")
+        inner_head = Path(inner[0]).name.lower()
+        inner_rest = inner[1:]
+        if inner_head in ("pytest", "pytest.exe"):
+            _build_pytest_argv(ctx, inner_rest, cwd_resolved, py_exe, effective_profile=effective_profile)
+        elif inner_head in ("ruff", "ruff.exe"):
+            _build_python_check_argv(ctx, ["ruff", *inner_rest], cwd_resolved, py_exe, effective_profile=effective_profile)
+        elif inner_head in ("mypy", "mypy.exe"):
+            _build_python_check_argv(ctx, ["mypy", *inner_rest], cwd_resolved, py_exe, effective_profile=effective_profile)
+        elif inner_head in ("python", "python3", "python.exe", "py", "py.exe") and len(inner_rest) >= 2 and inner_rest[0] == "-m":
+            mod = inner_rest[1]
+            if mod == "pytest":
+                _build_pytest_argv(ctx, inner_rest[2:], cwd_resolved, py_exe, effective_profile=effective_profile)
+            elif mod in ("py_compile", "unittest", "ruff", "mypy"):
+                _build_python_check_argv(ctx, [mod, *inner_rest[2:]], cwd_resolved, py_exe, effective_profile=effective_profile)
+            else:
+                raise GatewayPermissionError(f"uv run python -m {mod} is not allowed")
+        else:
+            raise GatewayPermissionError(
+                f"uv run target not allowed: {inner[0]}",
+                hint="Only pytest, ruff, mypy, or python -m {pytest,py_compile,unittest,ruff,mypy} are allowed under uv run.",
+            )
+        uv_bin = cfg.find_executable_safe(("uv.exe", "uv") if os.name == "nt" else ("uv",), exclude_dirs=(ws,))
+        if not uv_bin:
+            fallback_uv = Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+            if fallback_uv.is_file():
+                uv_bin = str(fallback_uv.resolve())
+            else:
+                raise RuntimeError("Executable for 'uv' not found on safe PATH")
+        return [uv_bin, *args[1:]]
     if sub == "py_compile":
         if len(args) < 2:
             raise ValueError("py_compile requires at least one file path")
@@ -1579,6 +1638,85 @@ def _read_package_json_scripts(cwd_resolved: Path) -> set[str]:
         return set()
 
 
+def _find_local_node_bin(cwd_resolved: Path, base_root: Path, names: tuple[str, ...]) -> str | None:
+    """Resolve a project-local executable under node_modules/.bin inside base_root."""
+    cur = cwd_resolved.resolve()
+    root_res = base_root.resolve()
+    while True:
+        bin_dir = cur / "node_modules" / ".bin"
+        if bin_dir.is_dir() and not _is_link_or_junction(bin_dir):
+            for nm in names:
+                cand = bin_dir / nm
+                if cand.is_file() and not _is_link_or_junction(cand):
+                    return str(cand)
+        if cur == root_res or cur == cur.parent:
+            break
+        cur = cur.parent
+    return None
+
+
+def _build_tsc_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    base_root: Path,
+    effective_profile: str | None = None,
+) -> list[str]:
+    tsc_args = args[1:] if (args and args[0] == "--") else list(args)
+    forbidden = {
+        "--outdir", "--outfile", "--declarationdir", "--generatecpuprofile",
+        "--generatetrace", "--plugins", "--watch", "-w",
+    }
+    jailed_read = ("-p", "--project")
+    jailed_write = ("--tsbuildinfofile",)
+    val_skip = {"--pretty", "--target", "-t", "--module", "-m", "--jsx", "--lib"}
+    idx = 0
+    while idx < len(tsc_args):
+        a = tsc_args[idx]
+        low = a.lower()
+        name = low.split("=", 1)[0]
+        if name in forbidden:
+            raise GatewayPermissionError(
+                f"tsc flag not allowed: {a}",
+                hint="Use --noEmit and -p/--project inside the workspace; output/watch/plugin flags are blocked.",
+            )
+        matched_j = False
+        for fl in (*jailed_read, *jailed_write):
+            for_w = fl in jailed_write
+            if low == fl:
+                if idx + 1 >= len(tsc_args):
+                    raise ValueError(f"tsc flag {a} requires a path")
+                _resolve_relative_to_cwd(
+                    ctx, tsc_args[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
+                idx += 2
+                matched_j = True
+                break
+            if low.startswith(fl + "="):
+                _resolve_relative_to_cwd(
+                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
+                idx += 1
+                matched_j = True
+                break
+        if matched_j:
+            continue
+        if name in val_skip and "=" not in low:
+            idx += 2
+            continue
+        if a.startswith("-"):
+            idx += 1
+            continue
+        _resolve_relative_to_cwd(ctx, a, cwd_resolved, for_write=False, must_exist=True)
+        idx += 1
+    tsc_names = ("tsc.cmd", "tsc.exe", "tsc") if os.name == "nt" else ("tsc",)
+    tsc_bin = _find_local_node_bin(cwd_resolved, base_root, tsc_names) or cfg.find_executable_safe(tsc_names, exclude_dirs=(base_root,))
+    if not tsc_bin:
+        raise RuntimeError("Executable for 'tsc' not found in node_modules/.bin or safe PATH")
+    return [tsc_bin, *tsc_args]
+
+
 def _build_npm_bun_argv(
     ctx: GatewayContext,
     tool: str,
@@ -1591,6 +1729,8 @@ def _build_npm_bun_argv(
     script = args[0] if args else "test"
     extra = args[1:] if args else []
     pkg_scripts = _read_package_json_scripts(cwd_resolved)
+    if script == "tsc" and "tsc" not in pkg_scripts:
+        return _build_tsc_argv(ctx, extra, cwd_resolved, base_root=ws, effective_profile=effective_profile)
     allowed_scripts = NPM_BUN_ALLOWED_SCRIPTS | pkg_scripts
     if not _SAFE_PKG_SCRIPT_RE.fullmatch(script) or script not in allowed_scripts:
         raise GatewayPermissionError(
@@ -1875,6 +2015,119 @@ def _build_cargo_argv(
 
     cargo_bin = _find_safe_exec(ctx, ("cargo.exe", "cargo") if os.name == "nt" else ("cargo",), "cargo")
     return [cargo_bin, *args]
+
+
+def _build_swift_argv(
+    ctx: GatewayContext,
+    args: list[str],
+    cwd_resolved: Path,
+    *,
+    effective_profile: str | None = None,
+) -> list[str]:
+    if not args or args[0] not in ("build", "test", "describe", "xcodebuild"):
+        raise GatewayPermissionError(
+            "swift_check requires args[0] in {'build', 'test', 'describe', 'xcodebuild'}",
+            hint="Use args like ['build'], ['test', '--filter', 'MyTests'], ['describe'], or ['xcodebuild', '-list'].",
+        )
+    sub = args[0]
+    rest = args[1:]
+    if sub == "xcodebuild":
+        allowed_actions = {"-list", "build", "test", "analyze", "build-for-testing", "test-without-building"}
+        forbidden_xb = {"-xcconfig", "-toolchain", "archive", "exportarchive", "-exportarchive", "install"}
+        jailed_read_xb = {"-project", "-workspace"}
+        jailed_write_xb = {"-deriveddatapath", "-resultbundlepath"}
+        val_skip_xb = {"-scheme", "-configuration", "-destination", "-sdk", "-only-testing", "-skip-testing"}
+        saw_action = False
+        idx = 0
+        while idx < len(rest):
+            a = rest[idx]
+            low = a.lower()
+            name = low.split("=", 1)[0]
+            if name in forbidden_xb:
+                raise GatewayPermissionError(
+                    f"xcodebuild argument not allowed: {a}",
+                    hint="Allowed xcodebuild actions: -list, build, test, analyze, build-for-testing, test-without-building.",
+                )
+            if low in allowed_actions:
+                saw_action = True
+                idx += 1
+                continue
+            matched_j = False
+            for fl in (*jailed_read_xb, *jailed_write_xb):
+                for_w = fl in jailed_write_xb
+                if low == fl:
+                    if idx + 1 >= len(rest):
+                        raise ValueError(f"xcodebuild flag {a} requires a path")
+                    _resolve_relative_to_cwd(
+                        ctx, rest[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
+                    idx += 2
+                    matched_j = True
+                    break
+                if low.startswith(fl + "="):
+                    _resolve_relative_to_cwd(
+                        ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                    )
+                    idx += 1
+                    matched_j = True
+                    break
+            if matched_j:
+                continue
+            if name in val_skip_xb and "=" not in low:
+                idx += 2
+                continue
+            idx += 1
+        if not saw_action:
+            raise GatewayPermissionError(
+                "xcodebuild requires an explicit action (-list, build, test, analyze, build-for-testing, test-without-building)",
+                hint="Example: ['xcodebuild', '-scheme', 'App', '-destination', 'platform=iOS Simulator,...', 'test'].",
+            )
+        xb_bin = _find_safe_exec(ctx, ("xcodebuild",), "xcodebuild")
+        return [xb_bin, *rest]
+
+    forbidden_sw = {"--disable-sandbox", "--manifest-cache", "-xcc", "-xlinker", "-xswiftc", "-xcxx", "-xmanifest"}
+    jailed_read_sw = {"--package-path"}
+    jailed_write_sw = {"--scratch-path", "--build-path", "--cache-path"}
+    val_skip_sw = {"-c", "--configuration", "--filter", "--type", "-j", "--jobs"}
+    idx = 0
+    while idx < len(rest):
+        a = rest[idx]
+        low = a.lower()
+        name = low.split("=", 1)[0]
+        if name in forbidden_sw:
+            raise GatewayPermissionError(
+                f"swift flag not allowed: {a}",
+                hint="Compiler/sandbox-override flags (-Xswiftc, -Xcc, -Xlinker, --disable-sandbox) are blocked.",
+            )
+        matched_j = False
+        for fl in (*jailed_read_sw, *jailed_write_sw):
+            for_w = fl in jailed_write_sw
+            if low == fl:
+                if idx + 1 >= len(rest):
+                    raise ValueError(f"swift flag {a} requires a path")
+                _resolve_relative_to_cwd(
+                    ctx, rest[idx + 1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
+                idx += 2
+                matched_j = True
+                break
+            if low.startswith(fl + "="):
+                _resolve_relative_to_cwd(
+                    ctx, a.split("=", 1)[1], cwd_resolved, for_write=for_w, must_exist=not for_w, effective_profile=effective_profile
+                )
+                idx += 1
+                matched_j = True
+                break
+        if matched_j:
+            continue
+        if name in val_skip_sw and "=" not in low:
+            idx += 2
+            continue
+        idx += 1
+    swift_bin = _find_safe_exec(ctx, ("swift.exe", "swift") if os.name == "nt" else ("swift",), "swift")
+    if sub == "describe":
+        return [swift_bin, "package", "describe", *rest]
+    return [swift_bin, sub, *rest]
 
 
 def _build_session_sync_argv(ctx: GatewayContext, args: list[str], cwd_resolved: Path, py_exe: str) -> list[str]:
@@ -2242,12 +2495,14 @@ def _build_allowlisted_argv(
         return _build_go_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "cargo_check":
         return _build_cargo_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
+    if tool == "swift_check":
+        return _build_swift_argv(ctx, args, cwd_resolved, effective_profile=effective_profile), cwd_resolved, eff_root
     if tool == "session_sync":
         return _build_session_sync_argv(ctx, args, cwd_resolved, py_exe), cwd_resolved, eff_root
     if tool == "wt":
         return _build_wt_argv(ctx, args, cwd_resolved, py_exe)
 
-    allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, session_sync, wt"
+    allowed_list = "git, rg, pytest, python_check, npm_test, bun_test, go_test, cargo_check, swift_check, session_sync, wt"
     if eff_shell:
         allowed_list += ", shell"
     raise GatewayPermissionError(

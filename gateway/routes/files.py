@@ -24,6 +24,7 @@ from ..exec_policy import _decode_bytes
 from ..file_ops import (
     _PatchPlanError,
     _atomic_write_bytes,
+    _build_plan_unified_diff,
     _checkpoint_path_validator,
     _checkpoint_sensitive_filter,
     _checkpoint_target_paths,
@@ -670,6 +671,17 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
+        dry_run = bool(body.get("dry_run", False))
+        if dry_run:
+            return await _execute_multi_file_patch(
+                ctx,
+                ip,
+                "/v1/files/patch_multi",
+                body.get("files"),
+                caller=caller,
+                effective_profile=eff_profile,
+                dry_run=True,
+            )
         verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(
             ctx, body, effective_profile=eff_profile
         )
@@ -697,6 +709,7 @@ async def handle_files_patch_multi(ctx: GatewayContext, request: Request) -> JSO
             effective_profile=eff_profile,
         )
     except _PatchPlanError as e:
+        audit_event(ctx, ip, "POST", "/v1/files/patch_multi", e.status, {"error": str(e)[:160]})
         return _error_json(ctx, e.status, str(e), hint=e.hint)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -722,10 +735,26 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
     caller = get_caller_identity(request)
     try:
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
-        verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(
-            ctx, body, effective_profile=eff_profile
-        )
+        dry_run = bool(body.get("dry_run", False))
+        verify_spec = None
+        rollback_on_fail = False
+        compact_flag = True
+        max_v_chars = 4000
+        if not dry_run:
+            verify_spec, rollback_on_fail, compact_flag, max_v_chars = _prevalidate_patch_verify(
+                ctx, body, effective_profile=eff_profile
+            )
         if "files" in body and body.get("files") is not None:
+            if dry_run:
+                return await _execute_multi_file_patch(
+                    ctx,
+                    ip,
+                    "/v1/files/patch",
+                    body.get("files"),
+                    caller=caller,
+                    effective_profile=eff_profile,
+                    dry_run=True,
+                )
             post_hashes_m: dict[Path, str] = {}
             resp = await _execute_multi_file_patch(
                 ctx,
@@ -760,6 +789,8 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
             )
             with ctx.acquire_path_locks([pre_res]):
                 plan_local = _plan_single_file_patch(ctx, raw_path, edits, effective_profile=eff_profile)
+                if dry_run:
+                    return plan_local, None, {}, {}
                 cp_local = _safe_create_checkpoint(
                     ctx,
                     "files_patch",
@@ -777,6 +808,21 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
             return plan_local, cp_local, hashes_local, advisories_local
 
         plan, cp_id, post_hashes, advisories = await asyncio.to_thread(_locked_single_patch)
+        if dry_run:
+            diff_text = await asyncio.to_thread(_build_plan_unified_diff, ctx, plan)
+            audit_event(ctx, ip, "POST", "/v1/files/patch", 200, {"dry_run": True, "path": plan["rel"], "edits": plan["edits_applied"]})
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "path": plan["rel"],
+                    "edits_applied": plan["edits_applied"],
+                    "bytes": len(plan["out_bytes"]),
+                    "eol": plan["eol"],
+                    "encoding": plan["encoding"],
+                    "diff": diff_text,
+                }
+            )
         audit_event(ctx, ip, "POST", "/v1/files/patch", 200, {"path": plan["rel"], "edits": plan["edits_applied"]})
         base_payload: dict[str, Any] = {
             "ok": True,
@@ -803,6 +849,7 @@ async def handle_files_patch(ctx: GatewayContext, request: Request) -> JSONRespo
             effective_profile=eff_profile,
         )
     except _PatchPlanError as e:
+        audit_event(ctx, ip, "POST", "/v1/files/patch", e.status, {"path": body.get("path", "") if "body" in locals() and isinstance(body, dict) else "", "error": str(e)[:160]})
         return _error_json(ctx, e.status, str(e), hint=e.hint)
     except BodyTooLargeError as e:
         return _error_json(ctx, 413, str(e), hint=f"Keep request JSON body under {ctx.max_request_body_bytes // (1024 * 1024)} MiB.")
@@ -844,20 +891,21 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
                 hint=f"For edits to existing files up to {ctx.max_file_patch_bytes // (1024 * 1024)} MiB, use POST /v1/files/patch instead of full-file overwrite.",
             )
 
-        def _locked_write() -> tuple[str | None, int | None, str, dict[str, Any]]:
+        def _locked_write() -> tuple[str | None, int | None, str, dict[str, Any], bool]:
             with ctx.acquire_path_locks([resolved]):
                 if resolved.exists() and resolved.is_dir():
-                    return None, 400, "Cannot overwrite a directory", {}
-                if resolved.exists() and not overwrite:
-                    return None, 409, "File already exists (pass overwrite:true)", {}
+                    return None, 400, "Cannot overwrite a directory", {}, False
+                existed_before = resolved.exists()
+                if existed_before and not overwrite:
+                    return None, 409, "File already exists (pass overwrite:true)", {}, True
                 cp_local = _safe_create_checkpoint(
                     ctx, "files_write", [(resolved, rel)], effective_profile=eff_profile
                 )
                 _atomic_write_bytes(resolved, out_bytes)
             advisories_local = _collect_write_advisories(ctx, [rel], [resolved], caller)
-            return cp_local, None, "", advisories_local
+            return cp_local, None, "", advisories_local, existed_before
 
-        cp_id, err_status, err_msg, advisories = await asyncio.to_thread(_locked_write)
+        cp_id, err_status, err_msg, advisories, existed_before = await asyncio.to_thread(_locked_write)
         if err_status is not None:
             return _error_json(ctx, err_status, err_msg)
         audit_event(ctx, ip, "POST", "/v1/files/write", 200, {"path": rel, "bytes": len(out_bytes)})
@@ -871,6 +919,8 @@ async def handle_files_write(ctx: GatewayContext, request: Request) -> JSONRespo
             checkpoint_id=str(cp_id or ""),
         )
         resp_payload: dict[str, Any] = {"ok": True, "path": rel, "bytes": len(out_bytes), "checkpoint_id": cp_id}
+        if existed_before and len(out_bytes) >= 16384:
+            resp_payload["tip"] = "For edits to large existing files, files_patch saves output tokens and supports dry_run/verify."
         resp_payload.update(advisories)
         return JSONResponse(resp_payload)
     except BodyTooLargeError as e:

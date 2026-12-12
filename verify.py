@@ -2834,7 +2834,7 @@ def main(argv: list[str] | None = None) -> None:
         st, _, _ = _req(base, token, "GET", "/v1/spec", auth=False)
         check("spec_unauth_401", st == 401, f"status={st}")
         st, body, raw = _req(base, token, "GET", "/v1/spec", auth=True)
-        expected_tools = 11 if body.get("allow_shell") else (4 if body.get("read_only") else 10)
+        expected_tools = 12 if body.get("allow_shell") else (4 if body.get("read_only") else 11)
         check(
             "spec_auth_200",
             st == 200

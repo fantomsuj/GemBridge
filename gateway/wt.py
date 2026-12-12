@@ -421,6 +421,17 @@ def cmd_create(args: argparse.Namespace) -> None:
     print(f"  Path   : {target}")
     print(f"  Prompt : Confine edits to `{prompt_path}` (branch `{branch}`).")
 
+    src_nm = repo / "node_modules"
+    dst_nm = target / "node_modules"
+    if src_nm.is_dir() and not src_nm.is_symlink() and not dst_nm.exists():
+        ign = run_git(repo, ["check-ignore", "-q", "node_modules"], check=False)
+        if ign.returncode == 0:
+            try:
+                dst_nm.symlink_to(src_nm, target_is_directory=True)
+                print(f"  Deps   : linked node_modules -> {src_nm}")
+            except OSError:
+                pass
+
     if not _is_path_accessible(target):
         print(
             f"  [WARN] Worktree `{target}` is outside WORKSPACE_ROOT (`{WORKSPACE_ROOT}`) "
@@ -504,6 +515,13 @@ def cmd_clean(args: argparse.Namespace) -> None:
     run_git(repo, ["worktree", "prune"], check=False)
     registered = {_norm_path(Path(e["worktree"])) for e in list_registered_worktrees(repo)}
     if target.exists() or _norm_path(target) in registered:
+        dst_nm = target / "node_modules"
+        if dst_nm.is_symlink():
+            try:
+                if dst_nm.resolve() == (repo / "node_modules").resolve():
+                    dst_nm.unlink()
+            except OSError:
+                pass
         rm_args = ["worktree", "remove"]
         if args.force:
             rm_args.append("--force")

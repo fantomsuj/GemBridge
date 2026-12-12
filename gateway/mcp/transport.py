@@ -921,7 +921,18 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
     out_headers["MCP-Protocol-Version"] = resolve_protocol_version_header(request, neg_ver)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    rt.audit_event(ip, "POST", ep_path, 202 if resp_obj is None else 200, {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms})
+    audit_meta: dict[str, Any] = {"method": str(method_name)[:64], "elapsed_ms": elapsed_ms}
+    if method_name == "tools/call" and isinstance(payload, dict) and isinstance(payload.get("params"), dict):
+        t_name = str(payload["params"].get("name") or "")[:64]
+        if t_name:
+            audit_meta["tool"] = t_name
+        if isinstance(resp_obj, dict):
+            res_obj = resp_obj.get("result")
+            if isinstance(res_obj, dict) and bool(res_obj.get("isError")):
+                audit_meta["is_error"] = True
+            elif "error" in resp_obj:
+                audit_meta["is_error"] = True
+    rt.audit_event(ip, "POST", ep_path, 202 if resp_obj is None else 200, audit_meta)
     if resp_obj is None:
         return Response(status_code=202, headers=out_headers)
     return JSONResponse(resp_obj, status_code=200, headers=out_headers)

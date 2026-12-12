@@ -364,6 +364,10 @@ async def call_mcp_tool(
             proj_val = str(arguments["project"]).strip()
             if proj_val:
                 qp_spec["project"] = proj_val
+        if "path" in arguments and arguments["path"] is not None:
+            path_val = str(arguments["path"]).strip()
+            if path_val:
+                qp_spec["path"] = path_val
         st, data = await dispatch_internal(rt, orig_request, "spec", "GET", "/v1/spec", query_params=qp_spec or None)
     elif name == "files_list":
         qp: dict[str, Any] = {}
