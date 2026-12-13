@@ -13,9 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **`stdin` parameter** on `shell_exec`, `exec_tool`, and `job_submit` (UTF-8, <= 1 MiB), so multiline commit messages and PR bodies skip shell quoting (`gh pr create --body-file -`, `git commit -F -`).
   - **`job_submit(tool="shell", command="...")`**, and bash-style `args=["-lc", "..."]` is accepted. `shell_exec` with `timeout_sec > 30` (max 600) runs as a background job, long-polls in the same call, and returns `job_id` (`upgraded_to_job: true`) if the job is still running.
   - **Chained `files_patch.verify`**: `verify` takes a list of up to 5 command strings or `{tool, args}` steps, runs them in order, and stops at the first failure (`failed_step`, per-step results).
+  - **Line-range `files_patch` edits**: an edit can be `{start_line, end_line, replacement}` (1-based, inclusive, numbered against the file as read; empty replacement deletes) instead of `target`, so large block deletes don't need the whole block echoed back.
   - **`workspace_spec(query=...)`** filters `git.sub_repos` by name, branch, or parent repo; the sub-repo scan limit goes from 60 to 150.
 
 ### Fixed
+- **`files_patch` 409 fuzzy hint CPU spin (`gateway/code_tools.py`)**: `find_closest_patch_hint` ran character-level `SequenceMatcher` over up to 1,200 windows for targets up to 16 KiB while holding path locks, taking minutes on a ~200-line target and tripping client `DEADLINE_EXCEEDED`. It now pre-ranks windows by stripped-line overlap in O(lines), scores only the top 25 (plus anchor hits) as line lists, prunes with `quick_ratio`, and stops after 250 ms. The hint also names the first differing line.
 - **`workspace_spec` git worktrees (`gateway/file_ops.py`)**: linked worktrees (a `.git` *file* with `gitdir: ...`) now report their real `branch` plus `worktree: true` and `worktree_of: <main repo>` (previously `branch: ""`); submodules are tagged `submodule: true`.
 
 ## [0.11.2] - 2026-12-12

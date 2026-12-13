@@ -6,6 +6,7 @@
 4. job_submit(command=...) and bash-style ["-lc", cmd] args; shell_exec timeout_sec>30 upgrades to a job
 5. stdin for shell_exec / exec_tool / job_submit
 6. files_patch verify accepts a list of steps and stops at the first failure
+7. 409 fuzzy hints stay fast on large targets; files_patch supports line-range edits
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from gateway import code_tools  # noqa: E402
 from gateway import config as cfg  # noqa: E402
 from gateway import exec_policy  # noqa: E402
 from gateway.mcp.transport import _wants_sse_keepalive  # noqa: E402
@@ -304,6 +307,70 @@ class TestRoundtripErgonomics(unittest.TestCase):
                     )
                     self.assertEqual(st3, 200)
                     self.assertIn("application/json", hdrs3.get("content-type", ""))
+                finally:
+                    _close_app(app)
+
+        asyncio.run(_run())
+
+    def test_07_patch_hint_large_target_is_fast(self) -> None:
+        lines = [f"  const widget{i} = createWidget({{ id: {i}, label: 'w{i}', size: {i % 7} }});" for i in range(1500)]
+        text = "\n".join(lines) + "\n"
+        tgt = lines[900:1100]
+        tgt[120] = tgt[120].replace("size", "sise")
+        t0 = time.monotonic()
+        hint = code_tools.find_closest_patch_hint(text, "\n".join(tgt))
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertIn("Closest match near L901-L1100", hint)
+        self.assertIn("First differing line: L1021", hint)
+        self.assertIn("99% similar", hint)
+
+        # No shared lines at all still returns within budget
+        noisy = "\n".join(f"zz{i} unrelated {i * 7}" for i in range(300))
+        t1 = time.monotonic()
+        code_tools.find_closest_patch_hint(text, noisy, time_budget_s=0.05)
+        self.assertLess(time.monotonic() - t1, 1.0)
+
+        # Single-line typos still use character-level similarity
+        self.assertIn("near L13-L13", code_tools.find_closest_patch_hint(text, "const widget12 = createWidget({ id: 12, labl: 'w12'"))
+
+    def test_08_files_patch_line_range_edits(self) -> None:
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="gb_lines_") as td:
+                app, ws, hdr = self._make_app(Path(td).resolve(), profile="standard")
+                try:
+                    f = ws / "w.ts"
+                    f.write_text("".join(f"line{i}\n" for i in range(1, 11)), encoding="utf-8")
+
+                    async def patch(edits: list[dict[str, Any]]) -> dict[str, Any]:
+                        st, _, raw = await _asgi_call(app, "POST", "/mcp", headers=hdr, json_body=_call("files_patch", {"path": "w.ts", "edits": edits}))
+                        self.assertEqual(st, 200)
+                        return json.loads(raw)["result"]
+
+                    # Two ranges numbered against the original file, plus a target edit
+                    res = await patch(
+                        [
+                            {"start_line": 2, "end_line": 4, "replacement": ""},
+                            {"start_line": 8, "end_line": 8, "replacement": "EIGHT\nEIGHT-B\n"},
+                            {"target": "line10", "replacement": "TEN"},
+                        ]
+                    )
+                    self.assertFalse(res["isError"], res)
+                    self.assertEqual(
+                        f.read_text(encoding="utf-8"),
+                        "line1\nline5\nline6\nline7\nEIGHT\nEIGHT-B\nline9\nTEN\n",
+                    )
+
+                    before = f.read_text(encoding="utf-8")
+                    oob = await patch([{"start_line": 7, "end_line": 99, "replacement": "x"}])
+                    self.assertTrue(oob["isError"])
+                    self.assertIn("out of bounds", oob["content"][0]["text"])
+                    overlap = await patch(
+                        [{"start_line": 1, "end_line": 3, "replacement": "a"}, {"start_line": 3, "end_line": 4, "replacement": "b"}]
+                    )
+                    self.assertTrue(overlap["isError"])
+                    both = await patch([{"target": "line1", "start_line": 1, "replacement": "x"}])
+                    self.assertTrue(both["isError"])
+                    self.assertEqual(f.read_text(encoding="utf-8"), before)
                 finally:
                     _close_app(app)
 
