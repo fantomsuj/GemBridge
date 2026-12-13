@@ -21,6 +21,7 @@ from ..exec_policy import (
     _build_allowlisted_argv,
     _build_shell_argv,
     _format_proc_output,
+    coerce_stdin_payload,
     _is_pure_sleep_command,
     _is_tool_call_readonly,
     _run_sync_proc,
@@ -67,6 +68,17 @@ _AUTO_COMPACT_EXEMPT_SHELL_RE = re.compile(
     re.IGNORECASE,
 )
 _SYNC_SEM_DISCONNECT_POLL_S = 0.25
+MAX_JOB_WAIT_SEC = 25.0
+MAX_STREAM_JOB_WAIT_SEC = 55.0
+
+
+def _max_job_wait_sec(request: Request) -> float:
+    """Long-poll ceiling: 55s when the MCP call is streamed over SSE with keepalives, else 25s."""
+    scope = getattr(request, "scope", None)
+    orig = scope.get("_orig_request") if isinstance(scope, dict) else None
+    state = getattr(orig if orig is not None else request, "state", None)
+    return MAX_STREAM_JOB_WAIT_SEC if bool(getattr(state, "mcp_sse_progress", False)) else MAX_JOB_WAIT_SEC
+
 
 
 @contextlib.asynccontextmanager
@@ -162,7 +174,8 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 f"Mount {root_prefix} is read-only (:ro); shell execution is blocked there",
                 hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
             )
-        argv = _build_shell_argv(ctx, command)
+        stdin_data = coerce_stdin_payload(body.get("stdin"))
+        argv = _build_shell_argv(ctx, command, interactive_stdin=stdin_data is not None)
 
         caller = get_caller_identity(request)
         t0 = time.monotonic()
@@ -174,6 +187,7 @@ async def handle_shell(ctx: GatewayContext, request: Request) -> Response:
                 _safe_subprocess_env(ctx, for_internal_tool=False, base_root=base_root, caller_author=caller.author),
                 timeout_sec,
                 max_buf_bytes=ctx.max_sync_proc_buf_bytes,
+                stdin_data=stdin_data,
             )
         elapsed = round(time.monotonic() - t0, 2)
         out_s, tr1 = _format_proc_output(ctx, out_b)
@@ -310,6 +324,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
             caller_author=caller.author,
         )
         repo_merge = extract_wt_merge_repo_from_argv(argv) if tool == "wt" else None
+        stdin_data = coerce_stdin_payload(body.get("stdin"))
 
         def _run_exec_sync() -> tuple[int, bytes, bytes]:
             if repo_merge is not None:
@@ -320,6 +335,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
                         env_exec,
                         timeout_sec,
                         max_buf_bytes=ctx.max_sync_proc_buf_bytes,
+                        stdin_data=stdin_data,
                     )
             return _run_sync_proc(
                 argv,
@@ -327,6 +343,7 @@ async def handle_exec(ctx: GatewayContext, request: Request) -> Response:
                 env_exec,
                 timeout_sec,
                 max_buf_bytes=ctx.max_sync_proc_buf_bytes,
+                stdin_data=stdin_data,
             )
 
         t0 = time.monotonic()
@@ -439,8 +456,20 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
         body = await _read_json_body(request, max_bytes=ctx.max_request_body_bytes)
         tool = str(body.get("tool", "")).strip()
         args = body.get("args") or []
+        raw_command = body.get("command")
+        if raw_command is not None:
+            if not tool:
+                tool = "shell"
+            if tool != "shell":
+                return _error_json(ctx, 400, "'command' is only valid with tool='shell' (use args for other tools)")
+            if not isinstance(raw_command, str) or not raw_command.strip():
+                return _error_json(ctx, 400, "'command' must be a non-empty string")
+            if args:
+                return _error_json(ctx, 400, "Pass either 'command' or 'args' for tool='shell', not both")
+            args = [raw_command]
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             return _error_json(ctx, 400, "args must be a list of strings")
+        stdin_data = coerce_stdin_payload(body.get("stdin"))
         eff_profile = resolve_effective_profile(ctx, request)
         is_ro_call = _is_tool_call_readonly(tool, args)
         if not is_ro_call:
@@ -449,13 +478,14 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                 return w_err
         timeout_sec = max(5, min(ctx.max_job_timeout, int(body.get("timeout_sec", 300))))
         raw_wait = body.get("wait_sec", 0)
+        max_wait = _max_job_wait_sec(request)
         try:
             wait_sec = float(raw_wait) if raw_wait is not None else 0.0
         except (TypeError, ValueError):
-            return _error_json(ctx, 400, "Invalid 'wait_sec' (must be a number 0..25)")
+            return _error_json(ctx, 400, f"Invalid 'wait_sec' (must be a number 0..{max_wait:g})")
         if wait_sec != wait_sec or wait_sec < 0.0:
-            return _error_json(ctx, 400, "Invalid 'wait_sec' (must be a number 0..25)")
-        wait_sec = min(25.0, wait_sec)
+            return _error_json(ctx, 400, f"Invalid 'wait_sec' (must be a number 0..{max_wait:g})")
+        wait_sec = min(max_wait, wait_sec)
         cwd_resolved, _, base_root, root_prefix = resolve_workspace_path_with_root(
             ctx, str(body.get("cwd", ".")), must_exist=True
         )
@@ -518,6 +548,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                         timeout_sec,
                         effective_root,
                         caller_author=caller.author,
+                        stdin_data=stdin_data,
                     )
             else:
                 _run_job_worker(
@@ -529,6 +560,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
                     timeout_sec,
                     effective_root,
                     caller_author=caller.author,
+                    stdin_data=stdin_data,
                 )
 
         threading.Thread(target=_job_worker_entry, daemon=True).start()
@@ -540,7 +572,7 @@ async def handle_jobs_create(ctx: GatewayContext, request: Request) -> JSONRespo
             202,
             {"job_id": job_id, "tool": tool, "cwd": rel_eff, "args": _sanitize_args_for_audit(ctx, args)},
         )
-        next_hint = f"Use job_status(job_id='{job_id}', wait_sec=25) to wait for completion (returns early when done); do not sleep in shell_exec."
+        next_hint = f"Use job_status(job_id='{job_id}', wait_sec={int(max_wait)}) to wait for completion (returns early when done); do not sleep in shell_exec."
         if wait_sec > 0.0:
             disc_req = request.scope.get("_orig_request") or request
             await _wait_for_job_done(ctx, job_id, wait_sec, disc_req)
@@ -634,13 +666,14 @@ async def handle_jobs_get(ctx: GatewayContext, request: Request) -> JSONResponse
     wait_raw = request.query_params.get("wait_sec", "").strip()
     wait_sec = 0.0
     if wait_raw:
+        max_wait = _max_job_wait_sec(request)
         try:
             wait_sec = float(wait_raw)
         except ValueError:
-            return _error_json(ctx, 400, "Invalid 'wait_sec' query parameter (must be a number 0..25)")
+            return _error_json(ctx, 400, f"Invalid 'wait_sec' query parameter (must be a number 0..{max_wait:g})")
         if wait_sec != wait_sec or wait_sec < 0.0:
-            return _error_json(ctx, 400, "Invalid 'wait_sec' query parameter (must be a number 0..25)")
-        wait_sec = min(25.0, wait_sec)
+            return _error_json(ctx, 400, f"Invalid 'wait_sec' query parameter (must be a number 0..{max_wait:g})")
+        wait_sec = min(max_wait, wait_sec)
 
     stdout_offset: int | None = None
     stderr_offset: int | None = None

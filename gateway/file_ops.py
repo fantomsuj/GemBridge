@@ -1614,17 +1614,79 @@ def _spec_collect_tree(
     }
 
 
+def _resolve_child_gitdir(git_entry: Path) -> tuple[Path | None, bool]:
+    """Resolve a child `.git` entry to its git dir; `.git` files (`gitdir: ...`) mark linked worktrees/submodules."""
+    try:
+        if _is_link_or_junction(git_entry):
+            return None, False
+        if git_entry.is_dir():
+            return git_entry, False
+        if not git_entry.is_file():
+            return None, False
+        raw = git_entry.read_text(encoding="utf-8", errors="replace")[:4096].strip()
+    except OSError:
+        return None, False
+    if not raw.startswith("gitdir:"):
+        return None, False
+    target = raw[len("gitdir:"):].strip()
+    if not target or "\x00" in target:
+        return None, False
+    gd = Path(target)
+    if not gd.is_absolute():
+        gd = git_entry.parent / gd
+    try:
+        gd = gd.resolve(strict=False)
+        if not gd.is_dir():
+            return None, False
+    except OSError:
+        return None, False
+    return gd, True
+
+
+def _read_head_branch(gitdir: Path) -> str:
+    head_file = gitdir / "HEAD"
+    try:
+        if not head_file.is_file() or _is_link_or_junction(head_file):
+            return ""
+        head_raw = head_file.read_text(encoding="utf-8", errors="replace")[:1024].strip()
+    except OSError:
+        return ""
+    if head_raw.startswith("ref: "):
+        ref = head_raw[5:].strip()
+        return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+    return head_raw[:8]
+
+
+def _worktree_parent_repo(gitdir: Path) -> Path | None:
+    """For a linked worktree gitdir (`<repo>/.git/worktrees/<name>`), return the main repo directory."""
+    if gitdir.parent.name != "worktrees":
+        return None
+    common = gitdir.parent.parent
+    commondir_file = gitdir / "commondir"
+    try:
+        if commondir_file.is_file():
+            raw = commondir_file.read_text(encoding="utf-8", errors="replace")[:4096].strip()
+            if raw:
+                cand = Path(raw)
+                common = (cand if cand.is_absolute() else gitdir / cand).resolve(strict=False)
+    except OSError:
+        pass
+    return common.parent if common.name == ".git" else common
+
+
 def _spec_collect_sub_repos(
     ctx: GatewayContext,
     root_dir: Path,
     *,
     base_root: Path | None = None,
     rel_prefix: str = "",
-    limit: int = 60,
-) -> list[dict[str, str]]:
-    """Fast zero-subprocess discovery of immediate child git repositories under a multi-repo parent."""
+    limit: int = 150,
+    query: str = "",
+) -> list[dict[str, Any]]:
+    """Fast zero-subprocess discovery of immediate child git repositories (incl. linked worktrees) under a multi-repo parent."""
     eff_base = base_root if base_root is not None else root_dir
-    repos: list[dict[str, str]] = []
+    q = (query or "").strip().lower()
+    repos: list[dict[str, Any]] = []
     candidates: list[tuple[str, Path]] = []
     try:
         with os.scandir(root_dir) as it:
@@ -1645,7 +1707,7 @@ def _spec_collect_sub_repos(
         return []
 
     candidates.sort(key=lambda item: item[0].lower())
-    for _name, child in candidates:
+    for name, child in candidates:
         if len(repos) >= limit:
             break
         git_entry = child / ".git"
@@ -1656,19 +1718,25 @@ def _spec_collect_sub_repos(
             continue
         if _is_sensitive_path(ctx, child, c_rel, base_root=eff_base):
             continue
-        branch = ""
-        head_file = git_entry / "HEAD"
-        if git_entry.is_dir() and head_file.is_file() and not _is_link_or_junction(head_file):
-            try:
-                head_raw = head_file.read_text(encoding="utf-8", errors="replace").strip()
-                if head_raw.startswith("ref: "):
-                    ref = head_raw[5:].strip()
-                    branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
-                elif head_raw:
-                    branch = head_raw[:8]
-            except OSError:
-                pass
-        repos.append({"path": c_rel, "branch": branch})
+        gitdir, is_linked = _resolve_child_gitdir(git_entry)
+        branch = _read_head_branch(gitdir) if gitdir is not None else ""
+        item: dict[str, Any] = {"path": c_rel, "branch": branch}
+        if is_linked and gitdir is not None:
+            parent_repo = _worktree_parent_repo(gitdir)
+            if parent_repo is not None:
+                item["worktree"] = True
+                try:
+                    parent_rel = parent_repo.relative_to(root_dir).as_posix()
+                    item["worktree_of"] = f"{rel_prefix.rstrip('/')}/{parent_rel}" if rel_prefix else parent_rel
+                except ValueError:
+                    item["worktree_of"] = parent_repo.name
+            else:
+                item["submodule"] = True
+        if q and not any(
+            q in str(v).lower() for v in (name, branch, item.get("worktree_of", ""))
+        ):
+            continue
+        repos.append(item)
     return repos
 
 
@@ -1722,13 +1790,17 @@ def _spec_collect_git(
     *,
     base_root: Path | None = None,
     rel_prefix: str = "",
+    query: str = "",
 ) -> dict[str, Any]:
     eff_base = base_root if base_root is not None else ws
     if not _is_inside_workspace_git_repo(ctx, ws, base_root=eff_base):
-        return {
+        res: dict[str, Any] = {
             "is_repo": False,
-            "sub_repos": _spec_collect_sub_repos(ctx, ws, base_root=eff_base, rel_prefix=rel_prefix),
+            "sub_repos": _spec_collect_sub_repos(ctx, ws, base_root=eff_base, rel_prefix=rel_prefix, query=query),
         }
+        if query:
+            res["query"] = query
+        return res
     deadline = time.monotonic() + max(0.5, min(5.0, float(timeout_sec)))
     git_bin = _find_safe_exec(ctx, ("git.exe", "git") if os.name == "nt" else ("git",), "git")
     env = _safe_subprocess_env(ctx, for_internal_tool=False, base_root=ws)

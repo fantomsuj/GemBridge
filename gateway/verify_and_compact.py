@@ -32,6 +32,7 @@ from .security import (
 )
 
 MAX_VERIFY_CMD_CHARS = 2048
+MAX_VERIFY_STEPS = 5
 MAX_COMPACT_OUTPUT_CHARS = 4000
 _SHELL_META_RE = re.compile(r"[;&|<>`$()\r\n\x00]")
 
@@ -437,7 +438,34 @@ def validate_verify_spec(
     Accepts either:
       - str: e.g. `"pytest tests/test_foo.py -q"` (shell in Power mode; allowlisted map in Standard mode)
       - dict: `{"tool": "pytest", "args": ["tests/test_foo.py", "-q"], "cwd": "."}` (works in Power & Standard)
+      - list of up to MAX_VERIFY_STEPS str/dict steps, run in order and stopping at the first failure
     """
+    if isinstance(verify, list):
+        if not verify:
+            raise ValueError("verify list cannot be empty")
+        if len(verify) > MAX_VERIFY_STEPS:
+            raise ValueError(f"verify list supports at most {MAX_VERIFY_STEPS} steps")
+        if any(isinstance(step, list) for step in verify):
+            raise ValueError("verify steps cannot be nested lists")
+        steps = [
+            validate_verify_spec(
+                ctx,
+                step,
+                verify_cwd=verify_cwd,
+                verify_timeout_sec=verify_timeout_sec,
+                effective_profile=effective_profile,
+            )
+            for step in verify
+        ]
+        if len(steps) == 1:
+            return steps[0]
+        return {
+            "tool": "chain",
+            "display": " && ".join(str(st["display"]) for st in steps),
+            "steps": steps,
+            "cwd_rel": steps[0]["cwd_rel"],
+            "timeout_sec": sum(int(st["timeout_sec"]) for st in steps),
+        }
     if effective_profile is not None:
         eff_prof = effective_profile.strip().lower()
         eff_ro = eff_prof not in ("standard", "power")
@@ -574,7 +602,7 @@ def validate_verify_spec(
             "timeout_sec": timeout_s,
         }
 
-    raise ValueError("verify must be a command string or {'tool': ..., 'args': [...]}")
+    raise ValueError("verify must be a command string, {'tool': ..., 'args': [...]}, or a list of those")
 
 
 async def run_inline_verify(
@@ -584,7 +612,35 @@ async def run_inline_verify(
     compact: bool = True,
     max_verify_chars: int = MAX_COMPACT_OUTPUT_CHARS,
 ) -> dict[str, Any]:
-    """Execute a pre-validated inline verification command under the sync semaphore."""
+    """Execute a pre-validated inline verification command (or chain of steps) under the sync semaphore."""
+    if "steps" in spec:
+        t_chain = time.monotonic()
+        step_results: list[dict[str, Any]] = []
+        failed_idx: int | None = None
+        for idx, step in enumerate(spec["steps"]):
+            step_res = await run_inline_verify(ctx, step, compact=compact, max_verify_chars=max_verify_chars)
+            step_results.append(step_res)
+            if not step_res["ok"]:
+                failed_idx = idx
+                break
+        last = step_results[-1]
+        chain_res: dict[str, Any] = {
+            "ok": failed_idx is None,
+            "command": ctx.redact(str(spec["display"])),
+            "tool": "chain",
+            "cwd": spec["cwd_rel"],
+            "exit_code": last["exit_code"],
+            "elapsed_sec": round(time.monotonic() - t_chain, 2),
+            "timed_out": bool(last.get("timed_out")),
+            "steps": step_results,
+            "steps_run": len(step_results),
+            "steps_total": len(spec["steps"]),
+        }
+        if failed_idx is not None:
+            chain_res["failed_step"] = failed_idx
+            chain_res["error"] = f"verify step {failed_idx + 1}/{len(spec['steps'])} failed: {step_results[-1]['command']}"
+            chain_res["output"] = str(last.get("output") or last.get("stderr") or "")
+        return chain_res
     t0 = time.monotonic()
     env = exec_policy._safe_subprocess_env(
         ctx,

@@ -14,6 +14,7 @@ import io
 import ipaddress
 import locale
 import os
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -1209,6 +1210,61 @@ def _clean_path_entry(raw_entry: str) -> str:
     else:
         entry = entry.strip('"').strip()
     return entry
+
+
+_DEFAULT_TOOL_PATH_DIRS: dict[str, tuple[str, ...]] = {
+    "darwin": ("/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "~/.local/bin", "~/.bun/bin", "~/.cargo/bin"),
+    "linux": ("/usr/local/bin", "~/.local/bin", "~/.bun/bin", "~/.cargo/bin"),
+}
+_DEFAULT_PATH_OFF_VALUES = frozenset({"0", "off", "none", "false", "no"})
+
+
+def default_tool_path_dirs(raw: str | None = None, *, platform: str | None = None) -> list[str]:
+    """
+    Resolve TASK_GATEWAY_DEFAULT_PATH into existing absolute tool directories.
+
+    Unset/empty -> platform defaults (macOS: Homebrew, /usr/local/bin, ~/.local/bin, ~/.bun/bin, ~/.cargo/bin);
+    'off'/'none'/'0' -> disabled; otherwise an os.pathsep-delimited list. Missing, relative, or
+    world-writable directories are skipped.
+    """
+    plat = platform or sys.platform
+    val = (raw or "").strip()
+    if val.lower() in _DEFAULT_PATH_OFF_VALUES:
+        return []
+    if val:
+        entries: tuple[str, ...] = tuple(val.split(os.pathsep))
+    else:
+        key = "darwin" if plat == "darwin" else ("linux" if plat.startswith("linux") else "")
+        entries = _DEFAULT_TOOL_PATH_DIRS.get(key, ())
+    out: list[str] = []
+    for raw_entry in entries:
+        entry = raw_entry.strip()
+        if not entry or any(ord(ch) < 0x20 for ch in entry):
+            continue
+        p = Path(entry).expanduser()
+        if not p.is_absolute() or ".." in p.parts:
+            continue
+        try:
+            if not p.is_dir():
+                continue
+            if os.name != "nt" and (p.stat().st_mode & 0o002):
+                continue
+        except OSError:
+            continue
+        norm = str(p).rstrip("/") or "/"
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def augment_process_path(dirs: list[str]) -> list[str]:
+    """Append missing `dirs` to this process's PATH (existing order wins); returns the dirs added."""
+    current = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    seen = {e.rstrip("/") or "/" for e in current}
+    added = [d for d in dirs if d not in seen]
+    if added:
+        os.environ["PATH"] = os.pathsep.join([*current, *added])
+    return added
 
 
 def find_executable_safe(
