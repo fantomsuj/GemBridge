@@ -2461,8 +2461,13 @@ def _build_allowlisted_argv(
                 f"Mount {root_prefix} is read-only (:ro); shell execution is blocked there",
                 hint=f"Switch {root_prefix} to Read-Write (:rw) in /ui -> Workspace to run shell commands inside it.",
             )
+        if len(args) == 2 and args[0] in ("-c", "-lc", "-l -c"):
+            # Tolerate bash-style ["-lc", "<command>"]: the command string is what runs.
+            args = [args[1]]
         if len(args) != 1 or not args[0].strip():
-            raise ValueError("tool='shell' requires args=['<command>'] (a single non-empty command string)")
+            raise ValueError(
+                "tool='shell' requires a single command: pass command='<command>' (or args=['<command>'])"
+            )
         return _build_shell_argv(ctx, args[0]), cwd_resolved, eff_root
     if tool == "git":
         return _build_git_argv(
@@ -2547,6 +2552,44 @@ def _append_bounded_bytes(buf: bytearray, chunk: bytes, max_bytes: int) -> bool:
     return False
 
 
+MAX_STDIN_BYTES = 1024 * 1024
+
+
+def coerce_stdin_payload(raw: Any) -> bytes | None:
+    """Validate an optional `stdin` request field (UTF-8 string, <= 1 MiB) and return its bytes."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("'stdin' must be a string")
+    data = raw.encode("utf-8")
+    if len(data) > MAX_STDIN_BYTES:
+        raise ValueError(f"'stdin' exceeds {MAX_STDIN_BYTES // 1024} KiB")
+    return data
+
+
+def start_stdin_writer(proc: subprocess.Popen, data: bytes | None) -> threading.Thread | None:
+    """Feed `data` to proc.stdin on a daemon thread, then close it (avoids pipe deadlocks)."""
+    if data is None or proc.stdin is None:
+        return None
+
+    def _feed() -> None:
+        try:
+            if data:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_feed, daemon=True)
+    t.start()
+    return t
+
+
 def _run_sync_proc(
     argv: list[str],
     cwd_resolved: Path,
@@ -2554,10 +2597,11 @@ def _run_sync_proc(
     timeout_sec: int,
     *,
     max_buf_bytes: int = MAX_SYNC_PROC_BUF_BYTES,
+    stdin_data: bytes | None = None,
 ) -> tuple[int, bytes, bytes]:
     kwargs: dict[str, Any] = {
         "cwd": str(cwd_resolved),
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "bufsize": 0,
@@ -2595,6 +2639,7 @@ def _run_sync_proc(
     t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf), daemon=True)
     t_out.start()
     t_err.start()
+    start_stdin_writer(proc, stdin_data)
 
     try:
         proc.wait(timeout=timeout_sec)

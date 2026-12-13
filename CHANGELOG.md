@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Fewer roundtrips for web MCP clients (Gemini Web over Tailscale Funnel)**:
+  - **SSE keepalive long-polls (`gateway/mcp/transport.py`, `gateway/routes/exec_jobs.py`)**: `tools/call` requests that would block past 15s (`job_status`/`job_submit` `wait_sec > 15`, `shell_exec`/`exec_tool` `timeout_sec > 15`, `files_patch` `verify_timeout_sec > 15`) are answered as an SSE stream with `: keepalive` comment frames when the client accepts `text/event-stream`, even without a `progressToken`. Streamed job waits now go up to 55s (non-streamed stay at 15s/25s). Disable with `TASK_GATEWAY_SSE_KEEPALIVE=0`.
+  - **Default tool PATH (`gateway/config.py`, `gateway/task_gateway.py`)**: at startup the gateway appends existing Homebrew/`/usr/local/bin`/`~/.local/bin`/`~/.bun/bin`/`~/.cargo/bin` dirs (macOS; Linux equivalents) to its PATH, so `node`, `npm`, `bun`, and `gh` resolve in `shell_exec`, allowlisted tools, and inline `verify`. Override with `TASK_GATEWAY_DEFAULT_PATH` (`os.pathsep` list) or turn off with `TASK_GATEWAY_DEFAULT_PATH=off`.
+  - **`stdin` parameter** on `shell_exec`, `exec_tool`, and `job_submit` (UTF-8, <= 1 MiB), so multiline commit messages and PR bodies skip shell quoting (`gh pr create --body-file -`, `git commit -F -`).
+  - **`job_submit(tool="shell", command="...")`**, and bash-style `args=["-lc", "..."]` is accepted. `shell_exec` with `timeout_sec > 30` (max 600) runs as a background job, long-polls in the same call, and returns `job_id` (`upgraded_to_job: true`) if the job is still running.
+  - **Chained `files_patch.verify`**: `verify` takes a list of up to 5 command strings or `{tool, args}` steps, runs them in order, and stops at the first failure (`failed_step`, per-step results).
+  - **`workspace_spec(query=...)`** filters `git.sub_repos` by name, branch, or parent repo; the sub-repo scan limit goes from 60 to 150.
+
+### Fixed
+- **`workspace_spec` git worktrees (`gateway/file_ops.py`)**: linked worktrees (a `.git` *file* with `gitdir: ...`) now report their real `branch` plus `worktree: true` and `worktree_of: <main repo>` (previously `branch: ""`); submodules are tagged `submodule: true`.
+
 ## [0.11.2] - 2026-12-12
 
 ### Added

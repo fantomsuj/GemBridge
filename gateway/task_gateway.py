@@ -28,6 +28,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import functools
 import importlib
+import os
 from pathlib import Path
 import sys
 import threading
@@ -403,6 +404,7 @@ def __getattr__(name: str) -> Any:
 def main() -> None:
     import uvicorn
 
+    added_path = cfg.augment_process_path(cfg.default_tool_path_dirs(cfg.get_setting("TASK_GATEWAY_DEFAULT_PATH", "")))
     default_app = _get_default_app()
     ctx: GatewayContext = default_app.state.ctx
     ctx.log.info(
@@ -413,6 +415,8 @@ def main() -> None:
         ctx.runtime.get_security_profile(),
         ctx.runtime.is_setup_required(),
     )
+    if added_path:
+        ctx.log.info("Appended default tool dirs to PATH: %s", os.pathsep.join(added_path))
     uvicorn.run(
         default_app,
         host=ctx.bind_host,

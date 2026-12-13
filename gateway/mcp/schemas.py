@@ -31,6 +31,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tree_max_entries": {"type": "integer", "minimum": 10, "maximum": 120},
                 "project": {"type": "string", "description": "Scope name for memory section."},
                 "path": {"type": "string", "description": "Optional repo folder or '@mount' for scoped tree/git/manifests."},
+                "query": {"type": "string", "maxLength": 128, "description": "Filter git.sub_repos by substring."},
             },
             "additionalProperties": False,
         },
@@ -243,7 +244,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "additionalProperties": False,
                     },
                 },
-                "verify": {"description": "Post-patch check: command string (e.g. 'pytest -q') or {tool, args, cwd}."},
+                "verify": {"description": "Post-patch check: command string, {tool, args, cwd}, or a list of up to 5 (stops at first failure)."},
                 "verify_cwd": {"type": "string", "default": "."},
                 "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
                 "rollback_on_fail": {"type": "boolean", "default": False, "description": "Auto-restore pre-patch checkpoint if verify fails."},
@@ -331,6 +332,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+                "stdin": {"type": "string"},
                 "compact": {"type": "boolean", "default": False, "description": "Compact verbose test/build output."},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
@@ -341,7 +343,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_submit",
-        "description": "Submit a long-running allowlisted command asynchronously (<=600s); pass wait_sec=25 (0..25) to long-poll instead of sleeping.",
+        "description": "Submit a long-running allowlisted command asynchronously (<=600s); pass wait_sec (<=55) to long-poll instead of sleeping.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -350,9 +352,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["git", "rg", "pytest", "python_check", "npm_test", "bun_test", "go_test", "cargo_check", "swift_check", "session_sync", "wt"],
                 },
                 "args": {"type": "array", "items": {"type": "string"}, "default": []},
+                "command": {"type": "string", "description": "For tool='shell'."},
+                "stdin": {"type": "string"},
                 "cwd": {"type": "string", "default": "."},
                 "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 300},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 55, "default": 0},
                 "compact": {"type": "boolean", "default": False},
                 "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
             },
@@ -363,13 +367,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "job_status",
-        "description": "Poll live status and redacted output of an async job (wait_sec up to 25 with SSE, clamped to 15 on non-streaming POST /mcp); supports offset deltas and compact=true.",
+        "description": "Poll live status and redacted output of an async job (wait_sec<=55; >15 needs SSE, else clamped to 15); supports offset deltas and compact=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string"},
                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000},
-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 55, "default": 0},
                 "stdout_offset": {"type": "integer", "minimum": 0},
                 "stderr_offset": {"type": "integer", "minimum": 0},
                 "compact": {"type": "boolean", "default": False},
@@ -507,13 +511,15 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
     "name": "shell_exec",
-    "description": "Run a short workspace-jailed shell command (<=30s, Power mode only, sanitized env & redacted output); use job_submit(tool='shell') for >15s.",
+    "description": "Run a workspace-jailed shell command (Power mode, sanitized env, redacted output); timeout_sec>30 runs it as a background job, long-polls, and returns job_id if unfinished.",
     "inputSchema": {
         "type": "object",
         "properties": {
             "command": {"type": "string"},
             "cwd": {"type": "string", "default": "."},
-            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20},
+            "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 20},
+            "wait_sec": {"type": "number", "minimum": 0, "maximum": 55},
+            "stdin": {"type": "string", "description": "Piped to stdin; avoids quoting multiline bodies."},
             "compact": {"type": "boolean", "default": False, "description": "Post-redaction output compaction (default false is lossless)."},
             "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
         },

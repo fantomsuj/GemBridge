@@ -127,7 +127,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
         "POST /v1/net/local_http": "JSON: {port, path='/', method='GET', headers={}, body=null, timeout_sec=5} -> loopback-only local dev server probe (SSRF-proof)",
         "POST /v1/exec": "Sync allowlisted tool (<=30s): {tool, args:[], cwd='.', timeout_sec=20}",
         "GET /jobs": "List recent jobs (?limit=20)",
-        "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25&stdout_offset=N&stderr_offset=N&tail_chars=N)",
+        "GET /jobs/{job_id}": "Poll live streaming async job status & redacted output (?wait_sec=0..25, 55 via MCP SSE&stdout_offset=N&stderr_offset=N&tail_chars=N)",
         "GET /v1/checkpoints": "List recent pre-mutation rollback snapshots (?limit=30)",
         "GET /v1/checkpoints/{cp_id}/diff": "Unified redacted diff for a snapshot vs current disk state",
         "GET /v1/collab/posts": "Read multi-agent collab board posts, threads, or blocker inbox (?scope=&thread_id=&kind=&since_seq=&limit=&threads_only=&blockers_only=&include_resolved=) -> returns next_since_seq & has_more",
@@ -151,7 +151,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                 "POST /v1/files/move": "JSON: {src, dst, overwrite=false} -> rename/move inside workspace (auto-checkpoint)",
                 "POST /v1/files/delete": "JSON: {path, allow_empty_dir=false, recursive=false} -> delete file, empty dir, or safe subtree (auto-checkpoint)",
                 "POST /v1/checkpoints/{cp_id}/restore": "Atomically roll back files captured in a checkpoint",
-                "POST /jobs": "Async allowlisted job (<=600s, wait_sec 0..25 event-driven): {tool, args:[], cwd='.', timeout_sec=300, wait_sec=0}",
+                "POST /jobs": "Async allowlisted job (<=600s, wait_sec 0..25 event-driven): {tool, args:[] | command (shell), stdin?, cwd='.', timeout_sec=300, wait_sec=0}",
                 "POST /jobs/{job_id}/cancel": "Terminate running async job",
                 "POST /v1/collab/posts": "Post a handoff/finding/question/claim/done/blocked update to the collab board (optional structured gate for blocked/done: {structured:{...}, require_structured=false})",
                 "POST /v1/collab/leases": "Claim advisory file leases: {paths:[...], ttl_sec=600, thread_id='', worktree_path='', note='', takeover=false}",
@@ -286,6 +286,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
             tree_max = max(10, min(120, int(request.query_params.get("tree_max_entries", "60"))))
         except ValueError:
             tree_max = 60
+        repo_query = (request.query_params.get("query") or "").strip()[:128]
 
         async def _run_section(sec_name: str) -> tuple[str, dict[str, Any]]:
             try:
@@ -311,6 +312,7 @@ async def handle_spec(ctx: GatewayContext, request: Request) -> JSONResponse:
                             1.5,
                             base_root=target_base_root,
                             rel_prefix=target_rel_prefix,
+                            query=repo_query,
                         ),
                         timeout=2.5,
                     )

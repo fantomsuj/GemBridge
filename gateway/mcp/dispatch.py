@@ -37,6 +37,7 @@ DEFAULT_MCP_VERSION = SUPPORTED_MCP_VERSIONS[0]
 MCP_SERVER_NAME = "gembridge"
 MCP_SERVER_VERSION = str(_PKG_VERSION or "0.11.2")
 MAX_NON_STREAM_JOB_WAIT_SEC = 15.0
+MAX_SYNC_SHELL_TIMEOUT_SEC = 30
 
 
 async def dispatch_internal(
@@ -368,6 +369,10 @@ async def call_mcp_tool(
             path_val = str(arguments["path"]).strip()
             if path_val:
                 qp_spec["path"] = path_val
+        if "query" in arguments and arguments["query"] is not None:
+            query_val = str(arguments["query"]).strip()
+            if query_val:
+                qp_spec["query"] = query_val[:128]
         st, data = await dispatch_internal(rt, orig_request, "spec", "GET", "/v1/spec", query_params=qp_spec or None)
     elif name == "files_list":
         qp: dict[str, Any] = {}
@@ -484,7 +489,29 @@ async def call_mcp_tool(
                     "hint": "Switch to Power mode in /ui or set TASK_GATEWAY_ALLOW_SHELL=1 (and TASK_GATEWAY_READ_ONLY=0) in gateway.env.",
                 }
             )
-        st, data = await dispatch_internal(rt, orig_request, "shell", "POST", "/v1/shell", json_body=arguments)
+        try:
+            req_timeout = int(arguments.get("timeout_sec", 20) or 20)
+        except (TypeError, ValueError):
+            req_timeout = 20
+        if req_timeout > MAX_SYNC_SHELL_TIMEOUT_SEC and "jobs_create" in handlers:
+            # Slow command: run it as a background shell job and long-poll in this same call.
+            has_sse = bool(getattr(getattr(orig_request, "state", None), "mcp_sse_progress", False))
+            job_body: dict[str, Any] = {
+                "tool": "shell",
+                "command": arguments.get("command"),
+                "cwd": arguments.get("cwd", "."),
+                "timeout_sec": req_timeout,
+                "wait_sec": arguments.get("wait_sec", 55 if has_sse else MAX_NON_STREAM_JOB_WAIT_SEC),
+            }
+            for opt in ("stdin", "compact", "max_compact_chars"):
+                if opt in arguments:
+                    job_body[opt] = arguments[opt]
+            st, data = await dispatch_internal(rt, orig_request, "jobs_create", "POST", "/jobs", json_body=job_body)
+            if isinstance(data, dict):
+                data["upgraded_to_job"] = True
+        else:
+            sync_args = {k: v for k, v in arguments.items() if k != "wait_sec"}
+            st, data = await dispatch_internal(rt, orig_request, "shell", "POST", "/v1/shell", json_body=sync_args)
     elif name == "proc_manage":
         if eff_ro or not eff_shell:
             return tool_err(

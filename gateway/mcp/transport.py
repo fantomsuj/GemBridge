@@ -23,7 +23,8 @@ from ..oauth_server import (
     _resolve_public_base_url,
     _sha256_hex,
 )
-from .dispatch import SUPPORTED_MCP_VERSIONS, handle_jsonrpc_message
+from ..config import get_setting
+from .dispatch import MAX_NON_STREAM_JOB_WAIT_SEC, SUPPORTED_MCP_VERSIONS, handle_jsonrpc_message
 from .schemas import _compact_json, get_tool_write_lane
 
 if TYPE_CHECKING:
@@ -116,6 +117,46 @@ def _write_queue_timeout_sec() -> float:
         return max(0.1, min(120.0, val))
     except ValueError:
         return DEFAULT_WRITE_QUEUE_TIMEOUT_SEC
+
+
+_SSE_KEEPALIVE_OFF = frozenset({"0", "off", "false", "no", "none"})
+
+
+def _wants_sse_keepalive(params: Any) -> bool:
+    """
+    True when a tools/call is expected to block longer than a plain POST /mcp can safely hold
+    (long-poll wait_sec > 15s, or a sync timeout > 15s). Such calls are answered as an SSE stream
+    with `: keepalive` comment frames so tunnels/proxies do not idle-close the connection, even
+    when the client sent no progressToken. Disable with TASK_GATEWAY_SSE_KEEPALIVE=0.
+    """
+    if not isinstance(params, dict):
+        return False
+    name = params.get("name")
+    args = params.get("arguments")
+    if not isinstance(name, str) or not isinstance(args, dict):
+        return False
+
+    def _num(key: str) -> float:
+        raw = args.get(key)
+        if isinstance(raw, bool):
+            return 0.0
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return 0.0
+        return val if val == val else 0.0
+
+    if name in ("job_status", "job_submit"):
+        needs = _num("wait_sec") > MAX_NON_STREAM_JOB_WAIT_SEC
+    elif name in ("shell_exec", "exec_tool"):
+        needs = _num("timeout_sec") > MAX_NON_STREAM_JOB_WAIT_SEC
+    elif name == "files_patch":
+        needs = _num("verify_timeout_sec") > MAX_NON_STREAM_JOB_WAIT_SEC
+    else:
+        needs = False
+    if not needs:
+        return False
+    return get_setting("TASK_GATEWAY_SSE_KEEPALIVE", "1").strip().lower() not in _SSE_KEEPALIVE_OFF
 
 
 async def _acquire_sem_with_disconnect(
@@ -798,7 +839,15 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
 
     accept_hdr = (request.headers.get("accept") or "").lower()
     wants_sse = "text/event-stream" in accept_hdr
-    is_sse_progress = bool(progress_token is not None and wants_sse)
+    is_sse_keepalive_only = bool(
+        progress_token is None
+        and wants_sse
+        and method_name == "tools/call"
+        and isinstance(payload, dict)
+        and "id" in payload
+        and _wants_sse_keepalive(payload.get("params"))
+    )
+    is_sse_progress = bool(progress_token is not None and wants_sse) or is_sse_keepalive_only
     if hasattr(request, "state"):
         request.state.mcp_sse_progress = is_sse_progress
     if is_sse_progress:
@@ -836,6 +885,10 @@ async def handle_mcp_post(rt: MCPServerRuntime, request: Request) -> Response:
                         break
                     step += 1
                     elapsed_s = round(time.monotonic() - t0, 1)
+                    if progress_token is None:
+                        # No progressToken: SSE comment frames keep the stream alive and are ignored by clients.
+                        yield f": keepalive {tool_label} {elapsed_s}s\n\n"
+                        continue
                     note = {
                         "jsonrpc": "2.0",
                         "method": "notifications/progress",

@@ -25,6 +25,7 @@ from .exec_policy import (
     _kill_proc_tree,
     _safe_subprocess_env,
     _trim_bounded_utf8,
+    start_stdin_writer,
 )
 from .security import audit_event
 
@@ -213,6 +214,7 @@ def _run_job_worker(
     timeout_sec: int,
     base_root: Path | None = None,
     caller_author: str = "",
+    stdin_data: bytes | None = None,
 ) -> None:
     queue_wait_cap = min(max(30.0, float(timeout_sec)), 300.0)
     queue_deadline = time.monotonic() + queue_wait_cap
@@ -240,7 +242,7 @@ def _run_job_worker(
             return
         kwargs: dict[str, Any] = {
             "cwd": str(cwd_resolved),
-            "stdin": subprocess.DEVNULL,
+            "stdin": subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "bufsize": 0,
@@ -256,6 +258,7 @@ def _run_job_worker(
         else:
             kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **kwargs)
+        start_stdin_writer(proc, stdin_data)
         with ctx.jobs_lock:
             ctx.running_procs[job_id] = proc
         started_at = time.time()

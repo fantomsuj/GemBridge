@@ -193,7 +193,7 @@ def build_initialize_instructions(
     else:
         parts.append(
             "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
-            "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
+            "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit/job_status(wait_sec=55); pipe multiline text via stdin."
         )
         if st.get("is_broad_workspace") and (eff_builtin_memory or eff_collab):
             target_lbl = (
