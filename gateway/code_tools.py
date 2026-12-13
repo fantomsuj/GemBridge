@@ -392,8 +392,25 @@ def resolve_symbol_range(path: Path, text: str, symbol: str) -> dict[str, Any]:
     }
 
 
-def find_closest_patch_hint(text: str, target: str, *, max_file_chars: int = 1048576) -> str:
-    """Return a concise fuzzy-match line hint when files_patch fails with 409 target not found."""
+PATCH_HINT_TIME_BUDGET_S = 0.25
+PATCH_HINT_MAX_CANDIDATES = 25
+
+
+def find_closest_patch_hint(
+    text: str,
+    target: str,
+    *,
+    max_file_chars: int = 1048576,
+    time_budget_s: float = PATCH_HINT_TIME_BUDGET_S,
+) -> str:
+    """
+    Return a concise fuzzy-match line hint when files_patch fails with 409 target not found.
+
+    Bounded cost: windows are pre-ranked by stripped-line overlap in O(lines), only the top
+    candidates are scored, multi-line targets are compared as line lists (not characters),
+    and scoring stops after `time_budget_s` so a hint never stalls a patch call.
+    """
+    fallback = "Target block not found. Use files_search or files_read to verify exact lines before retrying files_patch."
     if not text or not target or len(text) > max_file_chars or len(target) > 16384:
         return "Re-read the surrounding lines with files_read and pass the exact existing target text."
 
@@ -402,42 +419,73 @@ def find_closest_patch_hint(text: str, target: str, *, max_file_chars: int = 104
     if not file_lines or not target_lines:
         return "Re-read the file with files_read and pass the exact existing target text."
 
-    win = len(target_lines)
-    norm_target = "\n".join(ln.strip() for ln in target_lines)
-    if not norm_target.strip():
+    stripped_target = [ln.strip() for ln in target_lines]
+    if not any(stripped_target):
         return "Re-read the file with files_read and pass a non-whitespace target block."
+    stripped_file = [ln.strip() for ln in file_lines]
 
-    # Limit candidate scan cost on larger files
-    first_nonempty = next((ln.strip() for ln in target_lines if ln.strip()), "")
-    best_ratio = 0.0
-    best_start = 0
+    deadline = time.monotonic() + max(0.01, float(time_budget_s))
+    win = len(target_lines)
+    n_starts = max(1, len(file_lines) - win + 1)
+    target_set = {ln for ln in stripped_target if ln}
 
-    max_starts = max(1, len(file_lines) - win + 1)
-    step = 1 if max_starts <= 800 else max(1, max_starts // 800)
-    candidate_starts: list[int] = list(range(0, max_starts, step))
+    # O(lines) sliding-window count of file lines that also occur in the target.
+    hits = [1 if ln and ln in target_set else 0 for ln in stripped_file]
+    scores: list[int] = []
+    cur = sum(hits[:win])
+    scores.append(cur)
+    for start in range(1, n_starts):
+        cur += (hits[start + win - 1] if start + win - 1 < len(hits) else 0) - hits[start - 1]
+        scores.append(cur)
+
+    candidates: list[int] = []
+    if max(scores, default=0) > 0:
+        candidates = sorted(range(n_starts), key=lambda i: (-scores[i], i))[:PATCH_HINT_MAX_CANDIDATES]
+    # Anchor on the first non-empty target line (catches windows whose lines all differ slightly).
+    first_nonempty = next((ln for ln in stripped_target if ln), "")
     if first_nonempty:
         needle_tok = first_nonempty[:24]
-        for idx, ln in enumerate(file_lines[:max_starts]):
-            if needle_tok in ln.strip() and idx not in candidate_starts:
-                candidate_starts.append(idx)
+        anchors = [i for i in range(n_starts) if needle_tok in stripped_file[i]][:PATCH_HINT_MAX_CANDIDATES]
+        candidates.extend(i for i in anchors if i not in candidates)
+    if not candidates:
+        step = max(1, n_starts // 60)
+        candidates = list(range(0, n_starts, step))[:60]
 
-    for start in candidate_starts[:1200]:
-        chunk = "\n".join(ln.strip() for ln in file_lines[start : start + win])
-        ratio = difflib.SequenceMatcher(None, norm_target, chunk, autojunk=False).ratio()
+    use_char_level = win <= 3
+    norm_target = "\n".join(stripped_target)
+    best_ratio = 0.0
+    best_start = candidates[0]
+    for start in candidates:
+        if time.monotonic() > deadline:
+            break
+        window = stripped_file[start : start + win]
+        if use_char_level:
+            sm = difflib.SequenceMatcher(None, norm_target, "\n".join(window), autojunk=False)
+        else:
+            sm = difflib.SequenceMatcher(None, stripped_target, window, autojunk=False)
+        if sm.real_quick_ratio() <= best_ratio or sm.quick_ratio() <= best_ratio:
+            continue
+        ratio = sm.ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best_start = start
 
     if best_ratio < 0.45:
-        return "Target block not found. Use files_search or files_read to verify exact lines before retrying files_patch."
+        return fallback
 
     end_line = min(len(file_lines), best_start + win)
     preview_lines = file_lines[best_start : min(end_line, best_start + 6)]
     preview = "\n".join(f"L{best_start + 1 + i}: {ln[:120]}" for i, ln in enumerate(preview_lines))
     if len(preview) > 420:
         preview = preview[:417] + "..."
-    pct = int(round(best_ratio * 100))
-    return f"Closest match near L{best_start + 1}-L{end_line} ({pct}% similar):\n{preview}"
+    pct = int(best_ratio * 100)
+    diverge = ""
+    if not use_char_level:
+        for off, (want, have) in enumerate(zip(stripped_target, stripped_file[best_start:end_line])):
+            if want != have:
+                diverge = f"\nFirst differing line: L{best_start + 1 + off}: {file_lines[best_start + off][:120]}"
+                break
+    return f"Closest match near L{best_start + 1}-L{end_line} ({pct}% similar):\n{preview}{diverge}"
 
 
 def _expand_braces(pat: str) -> list[str]:

@@ -197,7 +197,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "files_patch",
-        "description": "Apply exact surgical edits to one file (path+edits) or atomically across up to 20 files (files), with optional inline verify and rollback_on_fail.",
+        "description": "Apply exact edits (target or original start_line/end_line) to one file or atomically across up to 20 files, with inline verify and rollback_on_fail.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -211,8 +211,10 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "target": {"type": "string"},
                             "replacement": {"type": "string"},
                             "replace_all": {"type": "boolean", "default": False},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
                         },
-                        "required": ["target", "replacement"],
+                        "required": ["replacement"],
                         "additionalProperties": False,
                     },
                 },
@@ -235,7 +237,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                         "replacement": {"type": "string"},
                                         "replace_all": {"type": "boolean", "default": False},
                                     },
-                                    "required": ["target", "replacement"],
+                                    "required": ["replacement"],
                                     "additionalProperties": False,
                                 },
                             },
@@ -511,7 +513,7 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
     "name": "shell_exec",
-    "description": "Run a workspace-jailed shell command (Power mode, sanitized env, redacted output); timeout_sec>30 runs it as a background job, long-polls, and returns job_id if unfinished.",
+    "description": "Run a workspace-jailed shell command (Power mode, sanitized env, redacted output); timeout_sec>30 runs as a job and returns job_id if unfinished.",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -519,7 +521,7 @@ MCP_SHELL_TOOL_DEFINITION: dict[str, Any] = {
             "cwd": {"type": "string", "default": "."},
             "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 600, "default": 20},
             "wait_sec": {"type": "number", "minimum": 0, "maximum": 55},
-            "stdin": {"type": "string", "description": "Piped to stdin; avoids quoting multiline bodies."},
+            "stdin": {"type": "string", "description": "Piped to stdin."},
             "compact": {"type": "boolean", "default": False, "description": "Post-redaction output compaction (default false is lossless)."},
             "max_compact_chars": {"type": "integer", "minimum": 300, "maximum": 16000, "default": 4000},
         },

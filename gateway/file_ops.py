@@ -1048,6 +1048,62 @@ class _PatchPlanError(Exception):
         self.hint = hint
 
 
+def _apply_line_range_edits(text: str, edits: list[Any], rel: str) -> tuple[str, list[tuple[int, dict[str, Any]]]]:
+    """
+    Apply `{start_line, end_line, replacement}` edits (1-based, inclusive, numbered against the file
+    as read) bottom-up so earlier ranges keep their numbering; return the text plus remaining target edits.
+    An empty replacement deletes the lines. Ranges may not overlap.
+    """
+    range_edits: list[tuple[int, int, int, str]] = []
+    target_edits: list[tuple[int, dict[str, Any]]] = []
+    for idx, ed in enumerate(edits):
+        if not isinstance(ed, dict):
+            raise _PatchPlanError(400, f"invalid edit at index {idx} in {rel}: must be an object")
+        if "start_line" not in ed and "end_line" not in ed:
+            target_edits.append((idx, ed))
+            continue
+        if ed.get("target") is not None:
+            raise _PatchPlanError(400, f"edit at index {idx} in {rel}: use either target or start_line/end_line, not both")
+        s_ln, e_ln, repl = ed.get("start_line"), ed.get("end_line", ed.get("start_line")), ed.get("replacement")
+        if (
+            not isinstance(s_ln, int)
+            or not isinstance(e_ln, int)
+            or isinstance(s_ln, bool)
+            or isinstance(e_ln, bool)
+            or not isinstance(repl, str)
+        ):
+            raise _PatchPlanError(400, f"invalid line-range edit at index {idx} in {rel}: start_line/end_line must be integers")
+        range_edits.append((idx, s_ln, e_ln, repl))
+    if not range_edits:
+        return text, target_edits
+
+    lines = text.split("\n")
+    trailing_nl = text.endswith("\n")
+    if trailing_nl:
+        lines.pop()
+    total = len(lines)
+    range_edits.sort(key=lambda r: r[1])
+    prev_end = 0
+    for idx, s_ln, e_ln, _repl in range_edits:
+        if not (1 <= s_ln <= e_ln <= total):
+            raise _PatchPlanError(
+                409,
+                f"line range {s_ln}-{e_ln} out of bounds at index {idx} in {rel} (file has {total} lines)",
+                hint="Re-read the file with files_read to get current line numbers.",
+            )
+        if s_ln <= prev_end:
+            raise _PatchPlanError(400, f"overlapping line ranges at index {idx} in {rel}")
+        prev_end = e_ln
+    for _idx, s_ln, e_ln, repl in reversed(range_edits):
+        norm_repl = repl.replace("\r\n", "\n")
+        new_lines = [] if norm_repl == "" else norm_repl.removesuffix("\n").split("\n")
+        lines[s_ln - 1 : e_ln] = new_lines
+    out = "\n".join(lines)
+    if trailing_nl and lines:
+        out += "\n"
+    return out, target_edits
+
+
 def _plan_single_file_patch(
     ctx: GatewayContext,
     raw_path: str,
@@ -1071,9 +1127,8 @@ def _plan_single_file_patch(
         )
     raw = resolved.read_bytes()
     text, native_eol, encoding, has_bom = _decode_file_preserving_meta(raw)
-    for idx, ed in enumerate(edits):
-        if not isinstance(ed, dict):
-            raise _PatchPlanError(400, f"invalid edit at index {idx} in {rel}: must be an object")
+    text, target_edits = _apply_line_range_edits(text, edits, rel)
+    for idx, ed in target_edits:
         target, replacement = ed.get("target"), ed.get("replacement")
         if not isinstance(target, str) or not isinstance(replacement, str) or not target:
             raise _PatchPlanError(400, f"invalid edit at index {idx} in {rel}")
